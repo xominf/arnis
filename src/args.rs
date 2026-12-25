@@ -255,6 +255,11 @@ pub struct Args {
     #[arg(long = "lidar-max-mb", default_value_t = 1000)]
     pub lidar_max_mb: u32,
 
+    /// In Homewood, Alabama: give buildings the maps leave untyped the houses, shops,
+    /// driveways and lawns usual in their neighbourhood. Mapped features win.
+    #[arg(long = "homewood", default_value_t = true, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub homewood: bool,
+
     /// Add building footprints from Overture Maps that are missing in OpenStreetMap.
     /// Helps sparsely mapped areas; may occasionally add a satellite-detected false positive.
     #[arg(long = "overture", default_value_t = true, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]

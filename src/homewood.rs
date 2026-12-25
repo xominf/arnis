@@ -1,0 +1,822 @@
+//! Homewood, Alabama: what the maps leave out of it.
+//!
+//! OpenStreetMap has few of Homewood's buildings, and Overture's outlines of the rest carry
+//! no type, material or roof. Untyped, they are drawn as anonymous blocks on paved ground.
+//! This fills those gaps from the character of each neighbourhood: bungalows and cottages in
+//! Edgewood, Spanish Revival and Tudor in Hollywood, frame cottages in Rosedale, brick
+//! ranches in West Homewood, brick shops downtown. The mix is typical, not surveyed: no
+//! single house is claimed to look as it does here. Nothing mapped is ever overwritten, and
+//! nothing outside the city limits is touched.
+
+use crate::args::Args;
+use crate::coordinate_system::geographic::LLBBox;
+use crate::deterministic_rng::element_rng;
+use crate::osm_parser::{
+    point_in_ring, ProcessedElement, ProcessedMemberRole, ProcessedNode, ProcessedWay,
+};
+use crate::projection::ProjectionSpec;
+use colored::Colorize;
+use fnv::FnvHashMap;
+use rand::RngExt;
+use std::collections::HashMap;
+
+/// The city limits (OSM relation 110170), simplified to about 60 m, as (lat, lon).
+#[rustfmt::skip]
+const CITY: [(f64, f64); 102] = [
+    (33.4717, -86.8385), (33.4741, -86.8356), (33.4724, -86.8340), (33.4741, -86.8289),
+    (33.4718, -86.8278), (33.4719, -86.8267), (33.4746, -86.8275), (33.4747, -86.8264),
+    (33.4672, -86.8226), (33.4665, -86.8205), (33.4713, -86.8134), (33.4786, -86.8134),
+    (33.4858, -86.7991), (33.4887, -86.7953), (33.4888, -86.7932), (33.4872, -86.7926),
+    (33.4866, -86.7846), (33.4842, -86.7857), (33.4838, -86.7811), (33.4812, -86.7804),
+    (33.4824, -86.7780), (33.4813, -86.7764), (33.4796, -86.7764), (33.4793, -86.7786),
+    (33.4760, -86.7786), (33.4759, -86.7743), (33.4772, -86.7723), (33.4733, -86.7681),
+    (33.4718, -86.7702), (33.4619, -86.7704), (33.4614, -86.7830), (33.4592, -86.7827),
+    (33.4567, -86.7856), (33.4552, -86.7918), (33.4601, -86.7918), (33.4477, -86.8059),
+    (33.4465, -86.8059), (33.4466, -86.8068), (33.4439, -86.8066), (33.4439, -86.8102),
+    (33.4429, -86.8102), (33.4432, -86.8125), (33.4423, -86.8125), (33.4415, -86.8174),
+    (33.4421, -86.8186), (33.4410, -86.8186), (33.4418, -86.8200), (33.4403, -86.8211),
+    (33.4402, -86.8201), (33.4391, -86.8217), (33.4367, -86.8214), (33.4369, -86.8228),
+    (33.4358, -86.8221), (33.4344, -86.8232), (33.4348, -86.8239), (33.4405, -86.8217),
+    (33.4406, -86.8234), (33.4398, -86.8230), (33.4394, -86.8245), (33.4385, -86.8243),
+    (33.4363, -86.8272), (33.4348, -86.8259), (33.4352, -86.8267), (33.4335, -86.8275),
+    (33.4336, -86.8303), (33.4321, -86.8303), (33.4285, -86.8390), (33.4265, -86.8390),
+    (33.4266, -86.8489), (33.4307, -86.8426), (33.4332, -86.8417), (33.4337, -86.8390),
+    (33.4367, -86.8390), (33.4364, -86.8366), (33.4407, -86.8261), (33.4430, -86.8260),
+    (33.4450, -86.8274), (33.4443, -86.8285), (33.4450, -86.8387), (33.4436, -86.8394),
+    (33.4439, -86.8481), (33.4483, -86.8472), (33.4484, -86.8484), (33.4505, -86.8483),
+    (33.4492, -86.8410), (33.4555, -86.8384), (33.4554, -86.8349), (33.4584, -86.8350),
+    (33.4585, -86.8381), (33.4573, -86.8380), (33.4573, -86.8401), (33.4586, -86.8384),
+    (33.4610, -86.8416), (33.4610, -86.8403), (33.4648, -86.8397), (33.4646, -86.8382),
+    (33.4668, -86.8399), (33.4657, -86.8381), (33.4680, -86.8324), (33.4720, -86.8347),
+    (33.4699, -86.8379), (33.4712, -86.8391),
+];
+
+/// (south, west, north, east) of `CITY`, for a quick no.
+const CITY_BOX: (f64, f64, f64, f64) = (33.4265, -86.8489, 33.4888, -86.7681);
+
+/// How far from a house its lawn reaches, in metres: the lots are narrow but deep.
+const LAWN_M: f64 = 26.0;
+
+/// Smallest and largest outline taken for a house, in m²; smaller ones are garages and sheds.
+const HOUSE_M2: std::ops::RangeInclusive<f64> = 50.0..=420.0;
+const GARAGE_M2: f64 = 18.0;
+/// Farthest a house stands from its street, in metres.
+const STREET_REACH_M: f64 = 60.0;
+/// Longest and shortest driveway laid, in metres.
+const DRIVEWAY_M: std::ops::RangeInclusive<f64> = 6.0..=45.0;
+
+const SALT_STYLE: u64 = 0x4057_00D0_0000_0001;
+const SALT_DRIVE: u64 = 0x4057_00D0_0000_0002;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Quarter {
+    Downtown,
+    Edgewood,
+    Hollywood,
+    Rosedale,
+    WestHomewood,
+    Elsewhere,
+}
+
+/// Quarters as (south, west, north, east), the first that holds a point wins.
+const QUARTERS: [(Quarter, (f64, f64, f64, f64)); 5] = [
+    // 18th Street South, 29th Avenue South and the streets between.
+    (Quarter::Downtown, (33.4772, -86.7945, 33.4836, -86.7872)),
+    // Bonita Drive, La Prado Place, Poinciana Drive, Hollywood Boulevard.
+    (Quarter::Hollywood, (33.4765, -86.7866, 33.4850, -86.7764)),
+    (Quarter::Rosedale, (33.4790, -86.7985, 33.4888, -86.7872)),
+    (Quarter::Edgewood, (33.4600, -86.8125, 33.4772, -86.7945)),
+    // Oak Grove Road, Edgemoor Estates, Edgemont Park.
+    (
+        Quarter::WestHomewood,
+        (33.4265, -86.8489, 33.4750, -86.8125),
+    ),
+];
+
+fn within((s, w, n, e): (f64, f64, f64, f64), lat: f64, lon: f64) -> bool {
+    (s..=n).contains(&lat) && (w..=e).contains(&lon)
+}
+
+/// Whether a point lies inside the city limits.
+fn in_city(lat: f64, lon: f64) -> bool {
+    within(CITY_BOX, lat, lon) && point_in_ring(lat, lon, &CITY)
+}
+
+fn quarter_at(lat: f64, lon: f64) -> Option<Quarter> {
+    in_city(lat, lon).then(|| {
+        QUARTERS
+            .iter()
+            .find(|(_, b)| within(*b, lat, lon))
+            .map_or(Quarter::Elsewhere, |q| q.0)
+    })
+}
+
+/// How far a garden reaches from its house, in metres, where that differs from the usual.
+pub fn lawn_reach_m(lat: f64, lon: f64) -> Option<f64> {
+    in_city(lat, lon).then_some(LAWN_M)
+}
+
+/// A wall as OSM would tag it: material, colour. No material for painted siding.
+type Wall = (Option<&'static str>, &'static str);
+const RED_BRICK: Wall = (Some("brick"), "#976253");
+const BROWN_BRICK: Wall = (Some("brick"), "#89684f");
+const PAINTED_BRICK: Wall = (Some("brick"), "#ebe5de");
+const WHITE_SIDING: Wall = (None, "#cfd5d6");
+const CREAM_SIDING: Wall = (None, "#cbc4b9");
+const GREY_SIDING: Wall = (None, "#9a9a94");
+const WHITE_STUCCO: Wall = (Some("stucco"), "#cfd5d6");
+const CREAM_STUCCO: Wall = (Some("stucco"), "#e0d6aa");
+const PEACH_STUCCO: Wall = (Some("stucco"), "#d2b2a1");
+
+/// A pitched roof: its material or colour tag.
+type Roof = (&'static str, &'static str);
+/// Asphalt shingle, dark grey to black.
+const SHINGLE: Roof = ("roof:material", "asphalt_shingle");
+const BROWN_SHINGLE: Roof = ("roof:colour", "#5a4030");
+const GREY_SHINGLE: Roof = ("roof:colour", "#808080");
+const CLAY_TILE: Roof = ("roof:material", "roof_tiles");
+
+struct Look {
+    walls: &'static [(Wall, u32)],
+    roofs: &'static [(Roof, u32)],
+    /// Share of hipped roofs; the rest are gabled.
+    hipped: f64,
+}
+
+const BUNGALOWS: Look = Look {
+    walls: &[
+        (RED_BRICK, 34),
+        (PAINTED_BRICK, 18),
+        (WHITE_SIDING, 20),
+        (CREAM_SIDING, 10),
+        (GREY_SIDING, 10),
+        (BROWN_BRICK, 8),
+    ],
+    roofs: &[(SHINGLE, 60), (BROWN_SHINGLE, 22), (GREY_SHINGLE, 18)],
+    hipped: 0.15,
+};
+
+const TUDOR: Look = Look {
+    walls: &[(RED_BRICK, 60), (BROWN_BRICK, 20), (PAINTED_BRICK, 20)],
+    roofs: &[(SHINGLE, 75), (BROWN_SHINGLE, 25)],
+    hipped: 0.1,
+};
+
+const SPANISH: Look = Look {
+    walls: &[(WHITE_STUCCO, 50), (CREAM_STUCCO, 30), (PEACH_STUCCO, 20)],
+    roofs: &[(CLAY_TILE, 1)],
+    hipped: 0.35,
+};
+/// Share of Hollywood's houses that are Spanish Revival.
+const SPANISH_SHARE: f64 = 0.35;
+
+const FRAME_COTTAGES: Look = Look {
+    walls: &[
+        (WHITE_SIDING, 40),
+        (CREAM_SIDING, 18),
+        (GREY_SIDING, 14),
+        (RED_BRICK, 28),
+    ],
+    roofs: &[(SHINGLE, 55), (GREY_SHINGLE, 25), (BROWN_SHINGLE, 20)],
+    hipped: 0.2,
+};
+
+const RANCHES: Look = Look {
+    walls: &[
+        (RED_BRICK, 50),
+        (BROWN_BRICK, 16),
+        (PAINTED_BRICK, 20),
+        (WHITE_SIDING, 8),
+        (GREY_SIDING, 6),
+    ],
+    roofs: &[(SHINGLE, 50), (GREY_SHINGLE, 25), (BROWN_SHINGLE, 25)],
+    hipped: 0.4,
+};
+
+const SHOPS: &[(Wall, u32)] = &[
+    (RED_BRICK, 55),
+    (BROWN_BRICK, 15),
+    (PAINTED_BRICK, 20),
+    (CREAM_STUCCO, 10),
+];
+
+fn pick<T: Copy>(options: &[(T, u32)], rng: &mut impl RngExt) -> T {
+    let total: u32 = options.iter().map(|o| o.1).sum();
+    let mut roll = rng.random_range(0..total);
+    for &(value, weight) in options {
+        if roll < weight {
+            return value;
+        }
+        roll -= weight;
+    }
+    options[0].0
+}
+
+/// What an untyped outline is taken for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    House,
+    Outbuilding,
+    Shop,
+}
+
+fn kind_of(quarter: Quarter, area_m2: f64, home_street: bool) -> Option<Kind> {
+    if quarter == Quarter::Downtown && !home_street {
+        return (area_m2 >= HOUSE_M2.start().to_owned()).then_some(Kind::Shop);
+    }
+    if HOUSE_M2.contains(&area_m2) {
+        Some(Kind::House)
+    } else {
+        (area_m2 < *HOUSE_M2.start()).then_some(Kind::Outbuilding)
+    }
+}
+
+/// Writes a kind's tags where the map has none.
+fn dress(tags: &mut HashMap<String, String>, id: u64, kind: Kind, quarter: Quarter, area_m2: f64) {
+    let mut rng = element_rng(id ^ SALT_STYLE);
+    let building = match kind {
+        Kind::House => "house",
+        Kind::Shop => "retail",
+        Kind::Outbuilding if area_m2 >= GARAGE_M2 => "garage",
+        Kind::Outbuilding => "shed",
+    };
+    tags.insert("building".to_string(), building.to_string());
+    let mut fill = |key: &str, value: &str| {
+        tags.entry(key.to_string())
+            .or_insert_with(|| value.to_string());
+    };
+    let look = match (kind, quarter) {
+        (Kind::Outbuilding, _) => return,
+        (Kind::Shop, _) => {
+            let (material, colour) = pick(SHOPS, &mut rng);
+            if let Some(material) = material {
+                fill("building:material", material);
+            }
+            fill("building:colour", colour);
+            fill("roof:shape", "flat");
+            return;
+        }
+        (_, Quarter::Hollywood) if rng.random_bool(SPANISH_SHARE) => &SPANISH,
+        (_, Quarter::Hollywood) => &TUDOR,
+        (_, Quarter::Rosedale) => &FRAME_COTTAGES,
+        (_, Quarter::WestHomewood) => &RANCHES,
+        _ => &BUNGALOWS,
+    };
+    let (material, colour) = pick(look.walls, &mut rng);
+    let (roof_key, roof) = pick(look.roofs, &mut rng);
+    let hipped = rng.random_bool(look.hipped);
+    if let Some(material) = material {
+        fill("building:material", material);
+    }
+    fill("building:colour", colour);
+    fill(roof_key, roof);
+    fill("roof:shape", if hipped { "hipped" } else { "gabled" });
+}
+
+/// Whether nothing on the map says what a building is or looks like.
+fn is_untyped(tags: &HashMap<String, String>) -> bool {
+    tags.get("building").map(String::as_str) == Some("yes")
+        && ![
+            "name",
+            "shop",
+            "amenity",
+            "office",
+            "craft",
+            "tourism",
+            "leisure",
+            "healthcare",
+            "religion",
+            "historic",
+            "man_made",
+            "telecom",
+            "industrial",
+            "railway",
+            "power",
+            "building:part",
+            "building:use",
+            "building:material",
+            "building:colour",
+        ]
+        .iter()
+        .any(|k| tags.contains_key(*k))
+}
+
+/// Land whose buildings are not homes.
+fn is_other_ground(tags: &HashMap<String, String>) -> bool {
+    matches!(
+        tags.get("landuse").map(String::as_str),
+        Some(
+            "commercial"
+                | "retail"
+                | "industrial"
+                | "religious"
+                | "education"
+                | "institutional"
+                | "construction"
+                | "cemetery"
+                | "railway"
+        )
+    ) || (!tags.contains_key("building")
+        && matches!(
+            tags.get("amenity").map(String::as_str),
+            Some("school" | "college" | "university" | "hospital" | "place_of_worship" | "parking")
+        ))
+}
+
+/// Something that makes the building it stands in a business.
+fn is_business(tags: &HashMap<String, String>) -> bool {
+    ["shop", "office", "craft", "healthcare"]
+        .iter()
+        .any(|k| tags.contains_key(*k))
+        || matches!(
+            tags.get("amenity").map(String::as_str),
+            Some(
+                "restaurant"
+                    | "cafe"
+                    | "fast_food"
+                    | "bar"
+                    | "pub"
+                    | "ice_cream"
+                    | "bank"
+                    | "fuel"
+                    | "pharmacy"
+                    | "doctors"
+                    | "dentist"
+                    | "clinic"
+                    | "veterinary"
+                    | "place_of_worship"
+                    | "school"
+                    | "library"
+                    | "townhall"
+                    | "fire_station"
+                    | "police"
+                    | "post_office"
+            )
+        )
+}
+
+type Ring = Vec<(f64, f64)>;
+
+fn ring_of(nodes: &[ProcessedNode]) -> Ring {
+    nodes
+        .iter()
+        .map(|n| (f64::from(n.x), f64::from(n.z)))
+        .collect()
+}
+
+fn area_and_centre(ring: &Ring) -> (f64, (f64, f64)) {
+    let n = ring.len().max(1) as f64;
+    let mean = ring
+        .iter()
+        .fold((0.0, 0.0), |a, p| (a.0 + p.0 / n, a.1 + p.1 / n));
+    let twice: f64 = (0..ring.len())
+        .map(|i| {
+            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+            a.0 * b.1 - b.0 * a.1
+        })
+        .sum();
+    (twice.abs() / 2.0, mean)
+}
+
+/// Points along the streets on a grid, for the street a building stands on.
+struct Streets {
+    cell: f64,
+    grid: FnvHashMap<(i32, i32), Vec<(f64, f64, bool)>>,
+}
+
+impl Streets {
+    fn build(elements: &[ProcessedElement], scale: f64) -> Self {
+        let mut streets = Self {
+            cell: STREET_REACH_M * scale,
+            grid: FnvHashMap::default(),
+        };
+        for e in elements {
+            let ProcessedElement::Way(w) = e else {
+                continue;
+            };
+            let home = match w.tags.get("highway").map(String::as_str) {
+                Some("residential" | "living_street") => true,
+                Some("primary" | "secondary" | "tertiary" | "unclassified") => false,
+                _ => continue,
+            };
+            for pair in w.nodes.windows(2) {
+                let (a, b) = (&pair[0], &pair[1]);
+                let (dx, dz) = (f64::from(b.x - a.x), f64::from(b.z - a.z));
+                let steps = (dx.hypot(dz) / 2.0).ceil().max(1.0);
+                for k in 0..=steps as i32 {
+                    let t = f64::from(k) / steps;
+                    let p = (f64::from(a.x) + dx * t, f64::from(a.z) + dz * t);
+                    streets
+                        .grid
+                        .entry(streets.key(p))
+                        .or_default()
+                        .push((p.0, p.1, home));
+                }
+            }
+        }
+        streets
+    }
+
+    fn key(&self, (x, z): (f64, f64)) -> (i32, i32) {
+        (
+            (x / self.cell).floor() as i32,
+            (z / self.cell).floor() as i32,
+        )
+    }
+
+    /// The nearest street point within reach, whether homes line it, and its distance.
+    fn nearest(&self, p: (f64, f64)) -> Option<((f64, f64), bool, f64)> {
+        let (cx, cz) = self.key(p);
+        (cx - 1..=cx + 1)
+            .flat_map(|x| (cz - 1..=cz + 1).map(move |z| (x, z)))
+            .filter_map(|c| self.grid.get(&c))
+            .flatten()
+            .map(|&(x, z, home)| ((x, z), home, (x - p.0).hypot(z - p.1)))
+            .filter(|s| s.2 <= self.cell)
+            .min_by(|a, b| a.2.total_cmp(&b.2))
+    }
+}
+
+/// Outlines on a grid, for the ones round a point.
+struct Outlines {
+    rings: Vec<(u64, Ring)>,
+    grid: FnvHashMap<(i32, i32), Vec<usize>>,
+}
+
+impl Outlines {
+    const CELL: f64 = 32.0;
+
+    fn build(rings: Vec<(u64, Ring)>) -> Self {
+        let mut grid: FnvHashMap<(i32, i32), Vec<usize>> = FnvHashMap::default();
+        for (i, (_, ring)) in rings.iter().enumerate() {
+            let fold = |f: fn(f64, f64) -> f64, start: f64| {
+                ring.iter()
+                    .fold((start, start), |a, p| (f(a.0, p.0), f(a.1, p.1)))
+            };
+            let (lo, hi) = (fold(f64::min, f64::MAX), fold(f64::max, f64::MIN));
+            let c = |v: f64| (v / Self::CELL).floor() as i32;
+            for x in c(lo.0)..=c(hi.0) {
+                for z in c(lo.1)..=c(hi.1) {
+                    grid.entry((x, z)).or_default().push(i);
+                }
+            }
+        }
+        Self { rings, grid }
+    }
+
+    /// The outlines a point lies in.
+    fn at(&self, (x, z): (f64, f64)) -> impl Iterator<Item = u64> + '_ {
+        let c = |v: f64| (v / Self::CELL).floor() as i32;
+        self.grid
+            .get(&(c(x), c(z)))
+            .into_iter()
+            .flatten()
+            .filter(move |&&i| point_in_ring(x, z, &self.rings[i].1))
+            .map(|&i| self.rings[i].0)
+    }
+}
+
+/// A driveway from the street up beside a house, on whichever side is clear, or none.
+fn driveway(
+    house: &Ring,
+    centre: (f64, f64),
+    street: (f64, f64),
+    buildings: &Outlines,
+    scale: f64,
+    left: bool,
+) -> Option<[(i32, i32); 2]> {
+    let (dx, dz) = (street.0 - centre.0, street.1 - centre.1);
+    let len = dx.hypot(dz);
+    if !DRIVEWAY_M.contains(&(len / scale)) {
+        return None;
+    }
+    let (ux, uz) = (dx / len, dz / len);
+    let clear = 2.0 * scale.max(0.5);
+    let sides = if left { [1.0, -1.0] } else { [-1.0, 1.0] };
+    sides.into_iter().find_map(|side| {
+        let (px, pz) = (-uz * side, ux * side);
+        // How far the house reaches out on this side.
+        let reach = house
+            .iter()
+            .map(|p| (p.0 - centre.0) * px + (p.1 - centre.1) * pz)
+            .fold(0.0, f64::max)
+            + clear;
+        let from = (centre.0 + px * reach, centre.1 + pz * reach);
+        let blocked = (0..=len as i32).any(|k| {
+            let k = f64::from(k);
+            [-1.5, 0.0, 1.5].iter().any(|off| {
+                let p = (from.0 + ux * k + px * off, from.1 + uz * k + pz * off);
+                buildings.at(p).next().is_some()
+            })
+        });
+        let cell = |p: (f64, f64)| (p.0.round() as i32, p.1.round() as i32);
+        (!blocked).then(|| [cell((from.0 + ux * len, from.1 + uz * len)), cell(from)])
+    })
+}
+
+fn driveway_way(house: u64, line: [(i32, i32); 2]) -> ProcessedElement {
+    let id = house ^ SALT_DRIVE;
+    let nodes = line
+        .iter()
+        .zip(0u64..)
+        .map(|(&(x, z), k)| ProcessedNode {
+            id: id.wrapping_add(k),
+            tags: Default::default(),
+            x,
+            z,
+        })
+        .collect();
+    let tags = [
+        ("highway", "service"),
+        ("service", "driveway"),
+        ("surface", "concrete"),
+    ];
+    ProcessedElement::Way(ProcessedWay {
+        id,
+        nodes,
+        tags: tags
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    })
+}
+
+/// Types and dresses Homewood's untyped buildings and lays their driveways. Runs once every
+/// source of buildings is merged, before the map is turned; does nothing outside Homewood.
+pub fn fill_gaps(args: &Args, llbbox: &LLBBox, elements: &mut Vec<ProcessedElement>) {
+    let (s, w, n, e) = CITY_BOX;
+    let (min, max) = (llbbox.min(), llbbox.max());
+    let apart = max.lat() < s || min.lat() > n || max.lng() < w || min.lng() > e;
+    if !args.homewood || args.skip_objects() || apart {
+        return;
+    }
+    let Ok((transformer, _)) = ProjectionSpec::from_args(args).transformer(llbbox) else {
+        return;
+    };
+    let geo = |(x, z): (f64, f64)| transformer.untransform_point_f64(x, z);
+    let (counts, drives) = fill(elements, args.scale, |p| {
+        let (lat, lon) = geo(p);
+        quarter_at(lat, lon)
+    });
+    if counts.iter().any(|&c| c > 0) {
+        println!(
+            "  Homewood: styled {} houses, {} garages and sheds and {} shops, laid {} driveways",
+            counts[0].to_string().bright_white().bold(),
+            counts[1],
+            counts[2],
+            drives
+        );
+    }
+}
+
+/// `fill_gaps` with the quarter of a block given: houses, outbuildings, shops; driveways.
+fn fill(
+    elements: &mut Vec<ProcessedElement>,
+    scale: f64,
+    quarter: impl Fn((f64, f64)) -> Option<Quarter>,
+) -> ([usize; 3], usize) {
+    let streets = Streets::build(elements, scale);
+    let (mut footprints, mut grounds) = (Vec::new(), Vec::new());
+    let (mut businesses, mut drives) = (Vec::new(), Vec::new());
+    for e in elements.iter() {
+        match e {
+            ProcessedElement::Node(n) if is_business(&n.tags) => {
+                businesses.push((f64::from(n.x), f64::from(n.z)));
+            }
+            ProcessedElement::Way(w) => {
+                if w.tags.contains_key("building") {
+                    footprints.push((w.id, ring_of(&w.nodes)));
+                } else if is_other_ground(&w.tags) {
+                    grounds.push((w.id, ring_of(&w.nodes)));
+                } else if w.tags.get("service").map(String::as_str) == Some("driveway") {
+                    drives.extend(ring_of(&w.nodes));
+                }
+            }
+            ProcessedElement::Relation(r) => {
+                let to = if r.tags.contains_key("building") {
+                    &mut footprints
+                } else if is_other_ground(&r.tags) {
+                    &mut grounds
+                } else {
+                    continue;
+                };
+                to.extend(
+                    r.members
+                        .iter()
+                        .filter(|m| m.role == ProcessedMemberRole::Outer)
+                        .map(|m| (r.id, ring_of(&m.way.nodes))),
+                );
+            }
+            _ => {}
+        }
+    }
+    let buildings = Outlines::build(footprints);
+    let grounds = Outlines::build(grounds);
+    let hosts: std::collections::HashSet<u64> =
+        businesses.iter().flat_map(|&p| buildings.at(p)).collect();
+
+    let mut counts = [0usize; 3];
+    let mut laid = Vec::new();
+    for e in elements.iter_mut() {
+        let ProcessedElement::Way(way) = e else {
+            continue;
+        };
+        if !is_untyped(&way.tags) || way.nodes.len() < 4 {
+            continue;
+        }
+        let ring = ring_of(&way.nodes);
+        let (area, centre) = area_and_centre(&ring);
+        let area_m2 = area / (scale * scale);
+        let Some(quarter) = quarter(centre) else {
+            continue;
+        };
+        let Some((street, home_street, _)) = streets.nearest(centre) else {
+            continue;
+        };
+        let Some(kind) = kind_of(quarter, area_m2, home_street) else {
+            continue;
+        };
+        // A shop may stand on retail land; a home does not, nor one a business is in.
+        if kind != Kind::Shop && (hosts.contains(&way.id) || grounds.at(centre).next().is_some()) {
+            continue;
+        }
+        dress(&mut way.tags, way.id, kind, quarter, area_m2);
+        counts[match kind {
+            Kind::House => 0,
+            Kind::Outbuilding => 1,
+            Kind::Shop => 2,
+        }] += 1;
+        let near = 25.0 * scale;
+        let mapped = drives
+            .iter()
+            .any(|d| (d.0 - centre.0).hypot(d.1 - centre.1) < near);
+        if kind == Kind::House && !mapped {
+            let left = element_rng(way.id ^ SALT_DRIVE).random_bool(0.5);
+            if let Some(line) = driveway(&ring, centre, street, &buildings, scale, left) {
+                laid.push(driveway_way(way.id, line));
+            }
+        }
+    }
+    let drives = laid.len();
+    elements.extend(laid);
+    (counts, drives)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn way(id: u64, pts: &[(i32, i32)], tags: &[(&str, &str)]) -> ProcessedElement {
+        ProcessedElement::Way(ProcessedWay {
+            id,
+            nodes: pts
+                .iter()
+                .zip(0u64..)
+                .map(|(&(x, z), k)| ProcessedNode {
+                    id: id * 100 + k,
+                    tags: Default::default(),
+                    x,
+                    z,
+                })
+                .collect(),
+            tags: tags
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        })
+    }
+
+    fn block(id: u64, x: i32, z: i32, w: i32, d: i32, tags: &[(&str, &str)]) -> ProcessedElement {
+        way(
+            id,
+            &[(x, z), (x + w, z), (x + w, z + d), (x, z + d), (x, z)],
+            tags,
+        )
+    }
+
+    fn street(kind: &str) -> ProcessedElement {
+        way(1, &[(0, 0), (200, 0)], &[("highway", kind)])
+    }
+
+    const YES: &[(&str, &str)] = &[("building", "yes")];
+
+    fn run(elements: &mut Vec<ProcessedElement>, q: Quarter) -> ([usize; 3], usize) {
+        fill(elements, 1.0, |_| Some(q))
+    }
+
+    #[test]
+    fn city_limits_hold_homewood_and_not_its_neighbours() {
+        for (lat, lon, q) in [
+            (33.4705, -86.8040, Quarter::Edgewood),
+            (33.4800, -86.7917, Quarter::Downtown),
+            (33.4794, -86.7833, Quarter::Hollywood),
+            (33.4847, -86.7937, Quarter::Rosedale),
+            (33.4578, -86.8261, Quarter::WestHomewood),
+        ] {
+            assert_eq!(quarter_at(lat, lon), Some(q), "{lat}, {lon}");
+        }
+        // Mountain Brook Village, downtown Birmingham, Homewood in Illinois.
+        for (lat, lon) in [
+            (33.4847, -86.7734),
+            (33.5186, -86.8104),
+            (41.5573, -87.6656),
+        ] {
+            assert_eq!(quarter_at(lat, lon), None, "{lat}, {lon}");
+            assert_eq!(lawn_reach_m(lat, lon), None);
+        }
+    }
+
+    #[test]
+    fn an_untyped_outline_on_a_home_street_becomes_a_house_with_a_driveway() {
+        let mut els = vec![
+            street("residential"),
+            block(2, 50, 15, 12, 10, YES),
+            block(3, 55, 40, 6, 6, YES),
+        ];
+        assert_eq!(run(&mut els, Quarter::Edgewood), ([1, 1, 0], 1));
+        let house = els[1].tags();
+        assert_eq!(house["building"], "house");
+        assert!(matches!(house["roof:shape"].as_str(), "gabled" | "hipped"));
+        assert_eq!(els[2].tags()["building"], "garage");
+        // The driveway runs from the street and through no building.
+        let ProcessedElement::Way(drive) = &els[3] else {
+            panic!("no driveway");
+        };
+        assert_eq!(drive.nodes[0].z, 0);
+        assert!(!(50..=62).contains(&drive.nodes[1].x));
+    }
+
+    #[test]
+    fn what_the_map_says_is_kept() {
+        let tagged: Vec<Vec<(&str, &str)>> = vec![
+            vec![("building", "church")],
+            vec![("building", "yes"), ("name", "Dawson Hall")],
+            vec![("building", "yes"), ("building:material", "stone")],
+            vec![("building", "yes"), ("amenity", "library")],
+        ];
+        for tags in tagged {
+            let mut els = vec![street("residential"), block(2, 50, 15, 12, 10, &tags)];
+            let before = els[1].tags().clone();
+            assert_eq!(run(&mut els, Quarter::Edgewood), ([0, 0, 0], 0), "{tags:?}");
+            assert_eq!(*els[1].tags(), before);
+        }
+        // A mapped roof shape and height stay on a house.
+        let tags = [("building", "yes"), ("roof:shape", "flat"), ("height", "4")];
+        let mut els = vec![street("residential"), block(2, 50, 15, 12, 10, &tags)];
+        run(&mut els, Quarter::Edgewood);
+        assert_eq!(els[1].tags()["roof:shape"], "flat");
+        assert_eq!(els[1].tags()["height"], "4");
+    }
+
+    #[test]
+    fn businesses_and_other_grounds_are_no_homes() {
+        let cafe = ProcessedElement::Node(ProcessedNode {
+            id: 9,
+            tags: [("amenity".to_string(), "cafe".to_string())].into(),
+            x: 55,
+            z: 20,
+        });
+        let mut els = vec![street("residential"), block(2, 50, 15, 12, 10, YES), cafe];
+        assert_eq!(run(&mut els, Quarter::Edgewood).0, [0, 0, 0]);
+        let school = block(8, 30, 5, 90, 60, &[("amenity", "school")]);
+        let mut els = vec![street("residential"), block(2, 50, 15, 12, 10, YES), school];
+        assert_eq!(run(&mut els, Quarter::Edgewood).0, [0, 0, 0]);
+    }
+
+    #[test]
+    fn downtown_lines_its_main_streets_with_shops_and_its_side_streets_with_homes() {
+        let mut els = vec![street("secondary"), block(2, 50, 8, 20, 30, YES)];
+        assert_eq!(run(&mut els, Quarter::Downtown), ([0, 0, 1], 0));
+        assert_eq!(els[1].tags()["building"], "retail");
+        let mut els = vec![street("residential"), block(2, 50, 15, 12, 10, YES)];
+        assert_eq!(run(&mut els, Quarter::Downtown).0, [1, 0, 0]);
+    }
+
+    #[test]
+    fn only_hollywood_has_clay_tile() {
+        let tiles = |q: Quarter| {
+            (0..400u64)
+                .filter(|&id| {
+                    let mut tags = HashMap::new();
+                    dress(&mut tags, id, Kind::House, q, 150.0);
+                    tags.get("roof:material").map(String::as_str) == Some("roof_tiles")
+                })
+                .count()
+        };
+        assert!((90..190).contains(&tiles(Quarter::Hollywood)));
+        assert_eq!(tiles(Quarter::Edgewood), 0);
+        assert_eq!(tiles(Quarter::WestHomewood), 0);
+    }
+
+    #[test]
+    fn driveways_keep_off_neighbours() {
+        // Walls close on both sides leave no room.
+        let mut els = vec![
+            street("residential"),
+            block(2, 50, 15, 12, 10, YES),
+            block(3, 36, 10, 12, 20, &[("building", "church")]),
+            block(4, 64, 10, 12, 20, &[("building", "church")]),
+        ];
+        assert_eq!(run(&mut els, Quarter::Edgewood), ([1, 0, 0], 0));
+    }
+}

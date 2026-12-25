@@ -4054,6 +4054,7 @@ fn gui_start_generation(
                         args.scale,
                         building_values.as_ref(),
                     );
+                    crate::homewood::fill_gaps(&args, &bbox, &mut parsed_elements);
 
                     osm_parser::sort_by_priority(&mut parsed_elements);
 

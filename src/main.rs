@@ -43,6 +43,7 @@ mod ground;
 mod ground_decoration;
 mod ground_generation;
 mod ground_scatter;
+mod homewood;
 mod hytale_block_map;
 mod java_version;
 mod land_cover;
@@ -1167,6 +1168,7 @@ fn run_generation_cli(mut args: Args, asked_mob_spawning: args::MobSpawning) {
         args.scale,
         building_values.as_ref(),
     );
+    homewood::fill_gaps(&args, &effective_bbox, &mut parsed_elements);
 
     osm_parser::sort_by_priority(&mut parsed_elements);
     bench.mark("sort_priority");

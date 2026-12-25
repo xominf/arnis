@@ -318,7 +318,14 @@ pub fn generate_ground_region(
     let tree_pack = editor.tree_pack();
     let terrain_enabled = ground.elevation_enabled;
     let has_survey = ground.has_survey();
-    let garden_reach = GardenReach::at(args.scale);
+    let garden_reach = {
+        let (lat, lon) = editor.geo_anchor();
+        let lawn = args
+            .homewood
+            .then(|| crate::homewood::lawn_reach_m(lat, lon))
+            .flatten();
+        GardenReach::reaching(lawn.unwrap_or(GARDEN_M), args.scale)
+    };
 
     let total_blocks: u64 =
         (iter_max_x - iter_min_x + 1).max(0) as u64 * (iter_max_z - iter_min_z + 1).max(0) as u64;
@@ -1945,10 +1952,13 @@ pub fn generate_ground_region(
     ground_pb.finish();
 }
 
+/// How far a garden reaches from its dwelling, in metres.
+const GARDEN_M: f64 = 12.0;
+
 /// How far a garden looks around it, in blocks at the run's scale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GardenReach {
-    /// Coarse cells to the nearest low dwelling, or tall building: about 12 m, at most 7
+    /// Coarse cells to the nearest low dwelling, or tall building: `GARDEN_M`, at most 7
     /// cells. A piece of a One World builds 32 blocks past its seam, and `seam_window`
     /// keeps the search inside that, which this one reach is bound by.
     cells: i32,
@@ -1962,11 +1972,16 @@ struct GardenReach {
 }
 
 impl GardenReach {
+    #[cfg(test)]
     fn at(scale: f64) -> Self {
+        Self::reaching(GARDEN_M, scale)
+    }
+
+    fn reaching(garden_m: f64, scale: f64) -> Self {
         let blocks = |m: f64| (m * scale).round() as i32;
         let cell = f64::from(crate::floodfill_cache::CoarseMask::CELL);
         Self {
-            cells: ((12.0 * scale / cell).ceil() as i32).clamp(1, 7),
+            cells: ((garden_m * scale / cell).ceil() as i32).clamp(1, 7),
             street: blocks(3.0).max(1),
             path: blocks(1.0).max(0),
             wall: blocks(1.0).max(1),
