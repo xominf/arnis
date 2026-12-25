@@ -14,6 +14,7 @@ use crate::deterministic_rng::element_rng;
 use crate::osm_parser::{
     point_in_ring, ProcessedElement, ProcessedMemberRole, ProcessedNode, ProcessedWay,
 };
+use crate::overture::MEASURED_LOW_TAG;
 use crate::projection::ProjectionSpec;
 use crate::trees::region::LocalTrees;
 use colored::Colorize;
@@ -93,6 +94,16 @@ const STREET_TREES: &[((&str, &str), u32)] = &[
     (("Cornus", "5"), 35),
 ];
 
+/// Estimated height from which a house has two storeys, in metres, and the most believed.
+/// The estimates are of a roof's middle rather than its ridge.
+const TWO_STOREY_M: f64 = 5.8;
+const TALLEST_HOUSE_M: f64 = 12.0;
+/// Apartment houses up to this size, in m², are under a pitched roof.
+const FLATS_ROOF_M2: f64 = 1200.0;
+/// Shops from here up, in m², are supermarkets and the like: one tall storey.
+const WIDE_SHOP_M2: f64 = 1500.0;
+
+const SALT_STOREYS: u64 = 0x4057_00D0_0000_0005;
 const SALT_LAWN: u64 = 0x4057_00D0_0000_0004;
 const SALT_TREE: u64 = 0x4057_00D0_0000_0003;
 const SALT_STYLE: u64 = 0x4057_00D0_0000_0001;
@@ -324,6 +335,50 @@ fn dress(tags: &mut HashMap<String, String>, id: u64, kind: Kind, quarter: Quart
     fill("building:colour", colour);
     fill(roof_key, roof);
     fill("roof:shape", if hipped { "hipped" } else { "gabled" });
+}
+
+/// A height nobody mapped: Overture's, estimated from the air.
+fn estimated_height_m(tags: &HashMap<String, String>) -> Option<f64> {
+    let metres = |key: &str| tags.get(key)?.parse::<f64>().ok();
+    let estimated = ["source", "arnis:height_source"]
+        .iter()
+        .any(|k| tags.get(*k).map(String::as_str) == Some("overture_maps"));
+    metres(MEASURED_LOW_TAG).or_else(|| estimated.then(|| metres("height")).flatten())
+}
+
+/// Gives a building its storeys where none are mapped, from Overture's estimate of its
+/// height. Most of Homewood is a storey under a roof, which the usual guess, two storeys
+/// whatever the estimate, loses. An estimate a tree over the roof has pushed past what a
+/// house or shed can be is dropped.
+fn set_storeys(
+    tags: &mut HashMap<String, String>,
+    id: u64,
+    kind: Kind,
+    quarter: Quarter,
+    area_m2: f64,
+) {
+    let estimate = estimated_height_m(tags);
+    let mapped =
+        tags.contains_key("building:levels") || (tags.contains_key("height") && estimate.is_none());
+    if mapped {
+        return;
+    }
+    let mut rng = element_rng(id ^ SALT_STOREYS);
+    let levels = match (kind, estimate) {
+        (Kind::Outbuilding, _) => 1,
+        (Kind::House, Some(h)) if h < TWO_STOREY_M => 1,
+        (Kind::House, Some(h)) if h < TALLEST_HOUSE_M || area_m2 < 250.0 => 2,
+        (Kind::House, None) if quarter == Quarter::WestHomewood => 1,
+        (Kind::House, None) => pick(&[(1, 60), (2, 40)], &mut rng),
+        (Kind::Shop, Some(h)) if h < 5.5 => 1,
+        (Kind::Shop, Some(h)) if h < 9.0 => 2,
+        (Kind::Shop, None) if area_m2 < WIDE_SHOP_M2 => pick(&[(1, 65), (2, 35)], &mut rng),
+        (Kind::Shop, None) => 1,
+        // Tall enough for its estimate to be worth more than a count.
+        _ => return,
+    };
+    tags.remove("height");
+    tags.insert("building:levels".to_string(), levels.to_string());
 }
 
 /// Whether nothing on the map says what a building looks like, or more than that it is a home.
@@ -765,7 +820,7 @@ fn fill(
         elements, scale, &quarter, &buildings, &grounds, &points, &sites,
     );
     narrow_creeks(elements, &quarter);
-    dress_shops(elements, &quarter);
+    dress_shops(elements, scale, &quarter);
     let trees = street_trees(elements, scale, &streets, &buildings, &quarter);
 
     let mut counts = [0usize; 3];
@@ -799,6 +854,7 @@ fn fill(
             continue;
         }
         dress(&mut way.tags, way.id, kind, quarter, area_m2);
+        set_storeys(&mut way.tags, way.id, kind, quarter, area_m2);
         counts[match kind {
             Kind::House => 0,
             Kind::Outbuilding => 1,
@@ -968,7 +1024,11 @@ fn name_landmarks(
 
 /// Gives mapped shops with no material or colour the brick and stucco of downtown, and
 /// public buildings mapped only by what they house the brick of theirs.
-fn dress_shops(elements: &mut [ProcessedElement], quarter: impl Fn((f64, f64)) -> Option<Quarter>) {
+fn dress_shops(
+    elements: &mut [ProcessedElement],
+    scale: f64,
+    quarter: impl Fn((f64, f64)) -> Option<Quarter>,
+) {
     for e in elements {
         let ProcessedElement::Way(w) = e else {
             continue;
@@ -989,10 +1049,47 @@ fn dress_shops(elements: &mut [ProcessedElement], quarter: impl Fn((f64, f64)) -
             _ => None,
         };
         let typed = w.tags.get("building").map(String::as_str) != Some("yes");
-        if !(shop || public.is_some())
-            || looks
-            || quarter(area_and_centre(&ring_of(&w.nodes)).1).is_none()
-        {
+        let flats = matches!(
+            w.tags.get("building").map(String::as_str),
+            Some("apartments" | "terrace")
+        );
+        if !(shop || flats || public.is_some()) {
+            continue;
+        }
+        let (area, centre) = area_and_centre(&ring_of(&w.nodes));
+        let area_m2 = area / (scale * scale);
+        let Some(place) = quarter(centre) else {
+            continue;
+        };
+        if shop {
+            set_storeys(&mut w.tags, w.id, Kind::Shop, place, area_m2);
+        }
+        // Homewood's garden apartments; the tall blocks are downtown.
+        if flats && place != Quarter::Downtown {
+            let mut rng = element_rng(w.id ^ SALT_STYLE);
+            if !w.tags.contains_key("height") && !w.tags.contains_key("building:levels") {
+                let levels = pick(&[("2", 65), ("3", 35)], &mut rng);
+                w.tags
+                    .insert("building:levels".to_string(), levels.to_string());
+            }
+            if !looks {
+                let (_, colour) = pick(&[(RED_BRICK, 60), (BROWN_BRICK, 40)], &mut rng);
+                for (k, v) in [
+                    ("building:material", "brick"),
+                    ("building:colour", colour),
+                    ("roof:material", "asphalt_shingle"),
+                ] {
+                    w.tags.entry(k.to_string()).or_insert_with(|| v.to_string());
+                }
+                if area_m2 < FLATS_ROOF_M2 {
+                    w.tags
+                        .entry("roof:shape".to_string())
+                        .or_insert_with(|| "hipped".to_string());
+                }
+            }
+            continue;
+        }
+        if looks || flats {
             continue;
         }
         if let Some(public) = public {
@@ -1371,6 +1468,35 @@ mod tests {
         assert!(!els[2].tags().contains_key("roof:shape"), "too wide a hall");
         assert_eq!(els[3].tags().len(), 2, "a parking deck is no hall");
         assert_eq!(els[4].tags()["landuse"], "grass");
+    }
+
+    #[test]
+    fn storeys_follow_the_estimate_and_never_a_mapped_height() {
+        let storeys = |tags: &[(&str, &str)], w: i32| {
+            let mut all = vec![("building", "yes")];
+            all.extend(tags);
+            let mut els = vec![street("residential"), block(2, 50, 15, w, 10, &all)];
+            run(&mut els, Quarter::Edgewood);
+            let tags = els[1].tags();
+            let levels = tags.get("building:levels").cloned();
+            (levels, tags.get("height").cloned())
+        };
+        let (one, two) = (Some("1".to_string()), Some("2".to_string()));
+        assert_eq!(
+            storeys(&[(MEASURED_LOW_TAG, "4.6")], 12),
+            (one.clone(), None)
+        );
+        assert_eq!(
+            storeys(&[(MEASURED_LOW_TAG, "7.1")], 12),
+            (two.clone(), None)
+        );
+        let tree = [("source", "overture_maps"), ("height", "14.7")];
+        assert_eq!(storeys(&tree, 12), (two, None), "a tree over the roof");
+        assert_eq!(storeys(&tree, 3), (one, None), "a tree over a shed");
+        assert_eq!(
+            storeys(&[("height", "9")], 12),
+            (None, Some("9".to_string()))
+        );
     }
 
     #[test]
