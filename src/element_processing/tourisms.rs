@@ -21,6 +21,14 @@ pub fn generate_tourisms(
         }
     }
 
+    if element
+        .tags
+        .contains_key(crate::element_processing::vulcan::TAG)
+    {
+        crate::element_processing::vulcan::place(editor, element);
+        return;
+    }
+
     if let Some(form) = crate::element_processing::statues::form(&element.tags) {
         crate::element_processing::statues::place(editor, element, form);
         return;

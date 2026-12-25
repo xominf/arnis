@@ -11,6 +11,7 @@
 use crate::args::Args;
 use crate::coordinate_system::geographic::LLBBox;
 use crate::deterministic_rng::element_rng;
+use crate::element_processing::vulcan;
 use crate::osm_parser::{
     point_in_ring, ProcessedElement, ProcessedMemberRole, ProcessedNode, ProcessedWay,
 };
@@ -102,6 +103,9 @@ const TALLEST_HOUSE_M: f64 = 12.0;
 const FLATS_ROOF_M2: f64 = 1200.0;
 /// Shops from here up, in m², are supermarkets and the like: one tall storey.
 const WIDE_SHOP_M2: f64 = 1500.0;
+
+/// Wikidata's Vulcan.
+const VULCAN: &str = "Q7943500";
 
 const SALT_STOREYS: u64 = 0x4057_00D0_0000_0005;
 const SALT_LAWN: u64 = 0x4057_00D0_0000_0004;
@@ -742,7 +746,11 @@ pub fn fill_gaps(args: &Args, llbbox: &LLBBox, elements: &mut Vec<ProcessedEleme
     let (s, w, n, e) = CITY_BOX;
     let (min, max) = (llbbox.min(), llbbox.max());
     let apart = max.lat() < s || min.lat() > n || max.lng() < w || min.lng() > e;
-    if !args.homewood || args.skip_objects() || apart {
+    if !args.homewood || args.skip_objects() {
+        return;
+    }
+    mark_vulcan(elements, args.scale);
+    if apart {
         return;
     }
     let Ok((transformer, _)) = ProjectionSpec::from_args(args).transformer(llbbox) else {
@@ -761,6 +769,48 @@ pub fn fill_gaps(args: &Args, llbbox: &LLBBox, elements: &mut Vec<ProcessedEleme
             counts[2],
             drives
         );
+    }
+}
+
+/// Marks the statue of Vulcan, just north of the city limits on Red Mountain and seen from
+/// all over Homewood, for `element_processing::vulcan` to build, and clads its tower in the
+/// sandstone it has.
+fn mark_vulcan(elements: &mut [ProcessedElement], scale: f64) {
+    let Some(at) = elements.iter_mut().find_map(|e| match e {
+        ProcessedElement::Node(n)
+            if n.tags.get("subject:wikidata").map(String::as_str) == Some(VULCAN)
+                && n.tags.get("artwork_type").map(String::as_str) == Some("statue") =>
+        {
+            n.tags.insert(vulcan::TAG.to_string(), "yes".to_string());
+            Some((f64::from(n.x), f64::from(n.z)))
+        }
+        _ => None,
+    }) else {
+        return;
+    };
+    for e in elements {
+        let ProcessedElement::Way(w) = e else {
+            continue;
+        };
+        let part = w.tags.contains_key("building:part");
+        if !(part || w.tags.contains_key("building")) {
+            continue;
+        }
+        let (_, centre) = area_and_centre(&ring_of(&w.nodes));
+        if (centre.0 - at.0).hypot(centre.1 - at.1) < 12.0 * scale {
+            for (k, v) in [
+                ("building:material", "sandstone"),
+                ("building:colour", "#c8b48c"),
+            ] {
+                w.tags.entry(k.to_string()).or_insert_with(|| v.to_string());
+            }
+            // The entrance hall round the tower's foot, which carries the statue's name.
+            if !part && !w.tags.contains_key("height") {
+                w.tags
+                    .entry("building:levels".to_string())
+                    .or_insert_with(|| "1".to_string());
+            }
+        }
     }
 }
 
@@ -1497,6 +1547,27 @@ mod tests {
             storeys(&[("height", "9")], 12),
             (None, Some("9".to_string()))
         );
+    }
+
+    #[test]
+    fn vulcan_is_marked_and_his_tower_is_sandstone() {
+        let mut els = vec![
+            block(1, 0, 0, 8, 8, &[("building:part", "yes"), ("height", "37")]),
+            block(2, 40, 0, 8, 8, &[("building", "yes")]),
+            ProcessedElement::Node(ProcessedNode {
+                id: 3,
+                tags: [("subject:wikidata", VULCAN), ("artwork_type", "statue")]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                x: 4,
+                z: 4,
+            }),
+        ];
+        mark_vulcan(&mut els, 1.0);
+        assert!(els[2].tags().contains_key(vulcan::TAG));
+        assert_eq!(els[0].tags()["building:material"], "sandstone");
+        assert!(!els[1].tags().contains_key("building:material"));
     }
 
     #[test]
