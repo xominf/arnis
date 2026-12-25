@@ -68,6 +68,9 @@ const DRIVEWAY_M: std::ops::RangeInclusive<f64> = 6.0..=45.0;
 
 /// Smallest outline taken for a public building, in m².
 const LANDMARK_M2: f64 = 120.0;
+/// Smallest outline a point beside it can name, in m², and how far off its middle may be.
+const BESIDE_M2: f64 = 250.0;
+const BESIDE_M: f64 = 60.0;
 /// A church's other buildings.
 const HALL: Landmark = &[
     ("building", "civic"),
@@ -90,6 +93,7 @@ const STREET_TREES: &[((&str, &str), u32)] = &[
     (("Cornus", "5"), 35),
 ];
 
+const SALT_LAWN: u64 = 0x4057_00D0_0000_0004;
 const SALT_TREE: u64 = 0x4057_00D0_0000_0003;
 const SALT_STYLE: u64 = 0x4057_00D0_0000_0001;
 const SALT_DRIVE: u64 = 0x4057_00D0_0000_0002;
@@ -271,7 +275,7 @@ enum Kind {
 
 fn kind_of(quarter: Quarter, area_m2: f64, home_street: bool) -> Option<Kind> {
     if quarter == Quarter::Downtown && !home_street {
-        return (area_m2 >= HOUSE_M2.start().to_owned()).then_some(Kind::Shop);
+        return (area_m2 >= *HOUSE_M2.start()).then_some(Kind::Shop);
     }
     if HOUSE_M2.contains(&area_m2) {
         Some(Kind::House)
@@ -352,18 +356,31 @@ fn is_untyped(tags: &HashMap<String, String>) -> bool {
     .any(|k| tags.contains_key(*k))
 }
 
+/// A hall of Samford University: red brick Georgian.
+const CAMPUS: Landmark = &[
+    ("building", "university"),
+    ("building:material", "brick"),
+    ("building:colour", "#976253"),
+];
+/// The slate a hall of up to `HALL_ROOF_M2` is under; larger ones are flat.
+const HALL_ROOF: Landmark = &[("roof:shape", "hipped"), ("roof:colour", "#54565c")];
+const HALL_ROOF_M2: std::ops::RangeInclusive<f64> = 100.0..=3500.0;
+
+const CHURCH: Landmark = &[
+    ("building", "church"),
+    ("building:material", "brick"),
+    ("building:colour", "#976253"),
+    ("roof:shape", "gabled"),
+    ("roof:colour", "#54565c"),
+];
+
 /// What a public building is by the point or grounds mapped where it stands, as tags.
 type Landmark = &'static [(&'static str, &'static str)];
 
 fn landmark(tags: &HashMap<String, String>) -> Option<Landmark> {
     Some(match tags.get("amenity")?.as_str() {
-        "place_of_worship" => &[
-            ("building", "church"),
-            ("building:material", "brick"),
-            ("building:colour", "#976253"),
-            ("roof:shape", "gabled"),
-            ("roof:colour", "#54565c"),
-        ],
+        "university" | "college" => CAMPUS,
+        "place_of_worship" => CHURCH,
         "school" => &[
             ("building", "school"),
             ("building:material", "brick"),
@@ -460,10 +477,13 @@ fn area_and_centre(ring: &Ring) -> (f64, (f64, f64)) {
     (twice.abs() / 2.0, mean)
 }
 
+/// A point on a street, and whether homes line it.
+type StreetPoint = (f64, f64, bool);
+
 /// Points along the streets on a grid, for the street a building stands on.
 struct Streets {
     cell: f64,
-    grid: FnvHashMap<(i32, i32), Vec<(f64, f64, bool)>>,
+    grid: FnvHashMap<(i32, i32), Vec<StreetPoint>>,
 }
 
 impl Streets {
@@ -740,6 +760,7 @@ fn fill(
     let hosts: std::collections::HashSet<u64> =
         businesses.iter().flat_map(|&p| buildings.at(p)).collect();
 
+    dress_campus(elements, scale, &quarter);
     name_landmarks(
         elements, scale, &quarter, &buildings, &grounds, &points, &sites,
     );
@@ -796,6 +817,72 @@ fn fill(
     (counts, drives)
 }
 
+/// Dresses the halls on Samford's grounds, most of them mapped by name alone, and sows the
+/// lawns between them, which the land cover map has as built-up.
+fn dress_campus(
+    elements: &mut Vec<ProcessedElement>,
+    scale: f64,
+    quarter: impl Fn((f64, f64)) -> Option<Quarter>,
+) {
+    let (mut rings, mut lawns) = (Vec::new(), Vec::new());
+    for e in elements.iter() {
+        let ProcessedElement::Way(w) = e else {
+            continue;
+        };
+        if w.tags.contains_key("building")
+            || w.tags.get("amenity").map(String::as_str) != Some("university")
+            || w.nodes.first().map(|n| (n.x, n.z)) != w.nodes.last().map(|n| (n.x, n.z))
+            || w.nodes.len() < 4
+        {
+            continue;
+        }
+        let ring = ring_of(&w.nodes);
+        if quarter(area_and_centre(&ring).1).is_none() {
+            continue;
+        }
+        rings.push((w.id, ring));
+        lawns.push(ProcessedElement::Way(ProcessedWay {
+            id: w.id ^ SALT_LAWN,
+            nodes: w.nodes.clone(),
+            tags: [("landuse".to_string(), "grass".to_string())]
+                .into_iter()
+                .collect(),
+        }));
+    }
+    if rings.is_empty() {
+        return;
+    }
+    let grounds = Outlines::build(rings);
+    for e in elements.iter_mut() {
+        let ProcessedElement::Way(w) = e else {
+            continue;
+        };
+        let hall = matches!(
+            w.tags.get("building").map(String::as_str),
+            Some("yes" | "university" | "dormitory")
+        ) && !["amenity", "shop", "building:material", "building:colour"]
+            .iter()
+            .any(|k| w.tags.contains_key(*k));
+        if !hall {
+            continue;
+        }
+        let (area, centre) = area_and_centre(&ring_of(&w.nodes));
+        if grounds.at(centre).next().is_none() {
+            continue;
+        }
+        let roofed = HALL_ROOF_M2.contains(&(area / (scale * scale)));
+        let plain = w.tags["building"] == "yes";
+        for (k, v) in CAMPUS.iter().chain(HALL_ROOF.iter().filter(|_| roofed)) {
+            if *k == "building" && plain {
+                w.tags.insert(k.to_string(), v.to_string());
+            } else {
+                w.tags.entry(k.to_string()).or_insert_with(|| v.to_string());
+            }
+        }
+    }
+    elements.extend(lawns);
+}
+
 /// Types the untyped buildings a church, school or public office is mapped in, or whose
 /// grounds they stand on. Churches only build their largest as one: the rest are halls.
 fn name_landmarks(
@@ -811,6 +898,12 @@ fn name_landmarks(
         .iter()
         .flat_map(|&(p, l)| buildings.at(p).map(move |id| (id, l)))
         .collect();
+    // Points in no building, which stand for the nearest large one.
+    let beside: Vec<bool> = points
+        .iter()
+        .map(|p| buildings.at(p.0).next().is_none() && quarter(p.0).is_some())
+        .collect();
+    let mut nearest: HashMap<usize, (f64, usize)> = HashMap::new();
     let sites: HashMap<u64, Landmark> = sites.iter().copied().collect();
     let mut on_site: HashMap<u64, Vec<(f64, usize)>> = HashMap::new();
     let set = |e: &mut ProcessedElement, tags: Landmark| {
@@ -836,13 +929,30 @@ fn name_landmarks(
         if area < LANDMARK_M2 * scale * scale || quarter(centre).is_none() {
             continue;
         }
+        for (k, &(p, _)) in points.iter().enumerate().filter(|&(k, _)| beside[k]) {
+            let far = (p.0 - centre.0).hypot(p.1 - centre.1);
+            if area >= BESIDE_M2 * scale * scale
+                && far <= BESIDE_M * scale
+                && nearest.get(&k).is_none_or(|n: &(f64, usize)| far < n.0)
+            {
+                nearest.insert(k, (far, i));
+            }
+        }
         if let Some(l) = inside.get(&way.id) {
             set(e, l);
         } else if let Some(site) = grounds.at(centre).find(|id| sites.contains_key(id)) {
             on_site.entry(site).or_default().push((area, i));
         }
     }
+    for (k, (_, i)) in nearest {
+        if elements[i].tags().get("building").map(String::as_str) == Some("yes") {
+            set(&mut elements[i], points[k].1);
+        }
+    }
     for (site, mut found) in on_site {
+        found.retain(|&(_, i)| {
+            elements[i].tags().get("building").map(String::as_str) == Some("yes")
+        });
         found.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         let tags = sites[&site];
         let church = tags.contains(&("building", "church"));
@@ -872,9 +982,13 @@ fn dress_shops(elements: &mut [ProcessedElement], quarter: impl Fn((f64, f64)) -
             .tags
             .keys()
             .any(|k| k.starts_with("building:col") || k.starts_with("building:mat"));
-        let public = (w.tags.get("building").map(String::as_str) == Some("yes"))
-            .then(|| landmark(&w.tags))
-            .flatten();
+        let public = match w.tags.get("building").map(String::as_str) {
+            Some("yes") => landmark(&w.tags),
+            Some("church" | "chapel") => Some(CHURCH),
+            Some("school" | "university" | "college" | "civic") => Some(HALL),
+            _ => None,
+        };
+        let typed = w.tags.get("building").map(String::as_str) != Some("yes");
         if !(shop || public.is_some())
             || looks
             || quarter(area_and_centre(&ring_of(&w.nodes)).1).is_none()
@@ -883,7 +997,7 @@ fn dress_shops(elements: &mut [ProcessedElement], quarter: impl Fn((f64, f64)) -
         }
         if let Some(public) = public {
             for (k, v) in public {
-                if *k == "building" {
+                if *k == "building" && !typed {
                     w.tags.insert(k.to_string(), v.to_string());
                 } else {
                     w.tags.entry(k.to_string()).or_insert_with(|| v.to_string());
@@ -1113,7 +1227,7 @@ mod tests {
     #[test]
     fn what_the_map_says_is_kept() {
         let tagged: Vec<Vec<(&str, &str)>> = vec![
-            vec![("building", "church")],
+            vec![("building", "warehouse")],
             vec![("building", "yes"), ("name", "Dawson Hall")],
             vec![("building", "house"), ("building:colour", "white")],
             vec![("building", "yes"), ("building:material", "stone")],
@@ -1131,6 +1245,12 @@ mod tests {
             block(2, 50, 15, 12, 10, &[("building", "house")]),
         ];
         assert_eq!(run(&mut els, Quarter::Edgewood), ([1, 0, 0], 1));
+        // A mapped church takes brick but keeps the roof it is mapped with.
+        let church = [("building", "church"), ("roof:shape", "dome")];
+        let mut els = vec![street("residential"), block(2, 50, 15, 12, 10, &church)];
+        run(&mut els, Quarter::Edgewood);
+        assert_eq!(els[1].tags()["building:material"], "brick");
+        assert_eq!(els[1].tags()["roof:shape"], "dome");
         // A mapped roof shape and height stay on a house.
         let tags = [("building", "yes"), ("roof:shape", "flat"), ("height", "4")];
         let mut els = vec![street("residential"), block(2, 50, 15, 12, 10, &tags)];
@@ -1177,6 +1297,13 @@ mod tests {
                 z: 30,
             }),
         ];
+        // Beside its building instead of in it, too.
+        let mut beside = els.clone();
+        if let ProcessedElement::Node(n) = &mut beside[2] {
+            n.z = 45;
+        }
+        run(&mut beside, Quarter::Edgewood);
+        assert_eq!(beside[1].tags()["building"], "church");
         run(&mut els, Quarter::Edgewood);
         assert_eq!(els[1].tags()["building"], "church");
         assert_eq!(els.len(), 3, "a church has no driveway laid");
@@ -1221,6 +1348,29 @@ mod tests {
         assert!(trees.iter().all(|t| (t.0 - 50).abs() >= 5), "{trees:?}");
         run(&mut elsewhere, Quarter::Edgewood);
         assert_eq!(elsewhere.len(), 4);
+    }
+
+    #[test]
+    fn campus_halls_are_brick_under_slate_among_lawns() {
+        let mut grounds = block(1, 0, 0, 200, 200, &[]);
+        if let ProcessedElement::Way(w) = &mut grounds {
+            w.tags
+                .insert("amenity".to_string(), "university".to_string());
+        }
+        let hall = [("building", "yes"), ("name", "Brooks Hall")];
+        let deck = [("building", "yes"), ("amenity", "parking")];
+        let mut els = vec![
+            grounds,
+            block(2, 20, 20, 30, 20, &hall),
+            block(3, 20, 60, 80, 80, &hall),
+            block(4, 120, 20, 30, 20, &deck),
+        ];
+        run(&mut els, Quarter::Elsewhere);
+        assert_eq!(els[1].tags()["roof:shape"], "hipped");
+        assert_eq!(els[2].tags()["building:material"], "brick");
+        assert!(!els[2].tags().contains_key("roof:shape"), "too wide a hall");
+        assert_eq!(els[3].tags().len(), 2, "a parking deck is no hall");
+        assert_eq!(els[4].tags()["landuse"], "grass");
     }
 
     #[test]
