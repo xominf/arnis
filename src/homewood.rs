@@ -180,7 +180,8 @@ const PEACH_STUCCO: Wall = (Some("stucco"), "#d2b2a1");
 type Roof = (&'static str, &'static str);
 /// Asphalt shingle, dark grey to black.
 const SHINGLE: Roof = ("roof:material", "asphalt_shingle");
-const BROWN_SHINGLE: Roof = ("roof:colour", "#33211f");
+/// Shingle in the weathered-wood browns, drawn as dark planks.
+const BROWN_SHINGLE: Roof = ("roof:material", "weathered_shingle");
 const GREY_SHINGLE: Roof = ("roof:colour", "#808080");
 const CLAY_TILE: Roof = ("roof:material", "roof_tiles");
 
@@ -321,32 +322,34 @@ fn dress(tags: &mut HashMap<String, String>, id: u64, kind: Kind, quarter: Quart
     fill("roof:shape", if hipped { "hipped" } else { "gabled" });
 }
 
-/// Whether nothing on the map says what a building is or looks like.
+/// Whether nothing on the map says what a building looks like, or more than that it is a home.
 fn is_untyped(tags: &HashMap<String, String>) -> bool {
-    tags.get("building").map(String::as_str) == Some("yes")
-        && ![
-            "name",
-            "shop",
-            "amenity",
-            "office",
-            "craft",
-            "tourism",
-            "leisure",
-            "healthcare",
-            "religion",
-            "historic",
-            "man_made",
-            "telecom",
-            "industrial",
-            "railway",
-            "power",
-            "building:part",
-            "building:use",
-            "building:material",
-            "building:colour",
-        ]
-        .iter()
-        .any(|k| tags.contains_key(*k))
+    matches!(
+        tags.get("building").map(String::as_str),
+        Some("yes" | "house" | "detached" | "residential")
+    ) && ![
+        "name",
+        "shop",
+        "amenity",
+        "office",
+        "craft",
+        "tourism",
+        "leisure",
+        "healthcare",
+        "religion",
+        "historic",
+        "man_made",
+        "telecom",
+        "industrial",
+        "railway",
+        "power",
+        "building:part",
+        "building:use",
+        "building:material",
+        "building:colour",
+    ]
+    .iter()
+    .any(|k| tags.contains_key(*k))
 }
 
 /// What a public building is by the point or grounds mapped where it stands, as tags.
@@ -762,7 +765,12 @@ fn fill(
         let Some((street, home_street, _)) = streets.nearest(centre) else {
             continue;
         };
-        let Some(kind) = kind_of(quarter, area_m2, home_street) else {
+        let kind = if way.tags["building"] == "yes" {
+            kind_of(quarter, area_m2, home_street)
+        } else {
+            HOUSE_M2.contains(&area_m2).then_some(Kind::House)
+        };
+        let Some(kind) = kind else {
             continue;
         };
         // A shop may stand on retail land; a home does not, nor one a business is in.
@@ -820,7 +828,8 @@ fn name_landmarks(
         let ProcessedElement::Way(way) = &*e else {
             continue;
         };
-        if !is_untyped(&way.tags) || way.nodes.len() < 4 {
+        let yes = way.tags.get("building").map(String::as_str) == Some("yes");
+        if !yes || !is_untyped(&way.tags) || way.nodes.len() < 4 {
             continue;
         }
         let (area, centre) = area_and_centre(&ring_of(&way.nodes));
@@ -1106,6 +1115,7 @@ mod tests {
         let tagged: Vec<Vec<(&str, &str)>> = vec![
             vec![("building", "church")],
             vec![("building", "yes"), ("name", "Dawson Hall")],
+            vec![("building", "house"), ("building:colour", "white")],
             vec![("building", "yes"), ("building:material", "stone")],
             vec![("building", "yes"), ("amenity", "kindergarten")],
         ];
@@ -1115,6 +1125,12 @@ mod tests {
             assert_eq!(run(&mut els, Quarter::Edgewood), ([0, 0, 0], 0), "{tags:?}");
             assert_eq!(*els[1].tags(), before);
         }
+        // A home mapped as no more than that is dressed.
+        let mut els = vec![
+            street("residential"),
+            block(2, 50, 15, 12, 10, &[("building", "house")]),
+        ];
+        assert_eq!(run(&mut els, Quarter::Edgewood), ([1, 0, 0], 1));
         // A mapped roof shape and height stay on a house.
         let tags = [("building", "yes"), ("roof:shape", "flat"), ("height", "4")];
         let mut els = vec![street("residential"), block(2, 50, 15, 12, 10, &tags)];

@@ -2341,6 +2341,7 @@ pub fn get_roof_block_for_material(material: &str, rng: &mut impl rand::RngExt) 
         "wood" | "timber" | "shingle" | "shingles" | "woodshingle" | "woodshingles" => {
             &[OAK_PLANKS, SPRUCE_PLANKS, DARK_OAK_PLANKS]
         }
+        "weatheredshingle" => &[DARK_OAK_PLANKS, SPRUCE_PLANKS],
         "thatch" | "straw" | "reed" | "reeds" | "palmleaves" => &[HAY_BALE],
         "asphalt" | "bitumen" | "tar" | "tarpaper" | "rolledasphalt" | "rolledroofing"
         | "asphaltshingle" | "asphaltshingles" | "roofingfelt" => &[
