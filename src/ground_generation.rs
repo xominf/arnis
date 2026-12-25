@@ -318,14 +318,14 @@ pub fn generate_ground_region(
     let tree_pack = editor.tree_pack();
     let terrain_enabled = ground.elevation_enabled;
     let has_survey = ground.has_survey();
-    let garden_reach = {
-        let (lat, lon) = editor.geo_anchor();
-        let lawn = args
-            .homewood
-            .then(|| crate::homewood::lawn_reach_m(lat, lon))
-            .flatten();
-        GardenReach::reaching(lawn.unwrap_or(GARDEN_M), args.scale)
-    };
+    let lawn = args
+        .homewood
+        .then(|| {
+            let (lat, lon) = editor.geo_anchor();
+            crate::homewood::lawn_reach_m(lat, lon)
+        })
+        .flatten();
+    let garden_reach = { GardenReach::reaching(lawn.unwrap_or(GARDEN_M), args.scale) };
 
     let total_blocks: u64 =
         (iter_max_x - iter_min_x + 1).max(0) as u64 * (iter_max_z - iter_min_z + 1).max(0) as u64;
@@ -753,7 +753,9 @@ pub fn generate_ground_region(
                             // Whether the cascade below laid this column's forest floor or garden.
                             let mut floored = false;
                             let mut gardened = false;
-                            let garden_here = cover_here == land_cover::LC_BUILT_UP
+                            // Under a town's yard trees too, where lawns run beneath them.
+                            let garden_here = (cover_here == land_cover::LC_BUILT_UP
+                                || (lawn.is_some() && cover_here == land_cover::LC_TREE_COVER))
                                 && gardens
                                     .get_or_insert_with(|| {
                                         garden_columns(
@@ -768,6 +770,7 @@ pub fn generate_ground_region(
                                     .is_some_and(|g| g[((z & 15) * 16 + (x & 15)) as usize]);
                             // Forest cover outside measured clearings, or open cover inside a stand.
                             let floor_here = forest_floor.filter(|_| match cover_here {
+                                land_cover::LC_TREE_COVER if garden_here => false,
                                 land_cover::LC_TREE_COVER => ground
                                     .canopy_height_m(coord)
                                     .is_none_or(|h| h >= crate::canopy::CANOPY_MIN_M),

@@ -574,6 +574,9 @@ pub(crate) fn surface_palette(
     if surface == Some("sett") {
         return SETTS;
     }
+    if tags.contains_key(crate::homewood::PALE_DRIVEWAY) {
+        return PALE_CONCRETE;
+    }
     if let Some(blocks) = surface.and_then(get_blocks_for_surface) {
         return blocks;
     }
@@ -586,6 +589,10 @@ pub(crate) fn surface_palette(
         _ => DEFAULT_ROAD_MIX,
     }
 }
+
+/// Poured concrete that has weathered pale, as a house's drive does. None of it is protected
+/// from a road, so the street a drive meets keeps its asphalt.
+const PALE_CONCRETE: &[Block] = &[SMOOTH_STONE, LIGHT_GRAY_CONCRETE_POWDER];
 
 /// Paving of sidewalks, paved paths and the built-up ground along a street: grey stones of
 /// several kinds laid together, as pavements are, rather than one flat grey.

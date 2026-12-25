@@ -209,6 +209,11 @@ pub fn load(
             }
             // Micro trees below this scale never stamp a model, so nothing to resolve.
             if forced.is_none() && scale >= crate::element_processing::tree::MICRO_TREE_MAX_SCALE {
+                lib.set_local_trees(
+                    args.homewood
+                        .then(|| crate::homewood::local_trees(lat, lon))
+                        .flatten(),
+                );
                 lib.attach_ecoregions(&ids, abs_lat);
             }
             lib.report();

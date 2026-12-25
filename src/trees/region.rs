@@ -359,6 +359,7 @@ pub struct RegionLibrary {
     blocks_per_meter: f64,
     sizes: SizeFilter,
     size_weights: Option<SizeWeights>,
+    local_trees: Option<LocalTrees>,
     total_realm: usize,
     total_vanilla: usize,
     /// Palms were left out at load, so mixes leave them out too.
@@ -632,6 +633,9 @@ fn weighted<T: Copy>(items: &[(T, u32)], roll: f64) -> Option<T> {
     None
 }
 
+/// A community mix as in `ecoregions.tsv`, and a vanilla-plus sprinkle.
+pub type LocalTrees = (&'static str, &'static [(&'static str, u32)]);
+
 /// Vanilla-plus trees sprinkled into each biome, by community name.
 fn vanilla_sprinkle(biome: EcoBiome) -> &'static [(&'static str, u32)] {
     use EcoBiome::*;
@@ -742,6 +746,7 @@ impl RegionLibrary {
             blocks_per_meter,
             sizes,
             size_weights: None,
+            local_trees: None,
             total_realm,
             total_vanilla,
             palms_stripped: exclude_palms,
@@ -807,6 +812,11 @@ impl RegionLibrary {
         self.palm = palm;
     }
 
+    /// A town's own trees in place of its ecoregion's: the mix and the vanilla sprinkle.
+    pub fn set_local_trees(&mut self, trees: Option<LocalTrees>) {
+        self.local_trees = trees;
+    }
+
     /// Resolves the area's ecoregion mixes, loading communities from other packs as needed.
     pub fn attach_ecoregions(&mut self, ids: &[u16], abs_lat: f64) {
         self.palms_default = abs_lat <= 35.0;
@@ -819,6 +829,7 @@ impl RegionLibrary {
             else {
                 continue;
             };
+            let mix = self.local_trees.map_or(mix, |t| t.0);
             let mut entries = Vec::new();
             for spec in parse_mix(mix) {
                 let community = match resolved.get(spec.key) {
@@ -852,7 +863,9 @@ impl RegionLibrary {
                     }
                 }
             }
-            let sprinkle: Vec<MixItem> = vanilla_sprinkle(eco.biome)
+            let sprinkle: Vec<MixItem> = self
+                .local_trees
+                .map_or_else(|| vanilla_sprinkle(eco.biome), |t| t.1)
                 .iter()
                 .filter_map(|&(name, w)| {
                     let pos = self

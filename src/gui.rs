@@ -2557,6 +2557,9 @@ fn piece_argv(args: &Args, world_path: &Path, flags: &[String]) -> Vec<std::ffi:
             format!("--lidar-max-mb={}", args.lidar_max_mb),
         ]);
     }
+    if !args.homewood {
+        values.push("--homewood=false".to_string());
+    }
     // Without a token a piece refuses the facades it is asked for; the window builds without.
     if let Some(on) = args.mapillary_facades {
         let on = on && args.mapillary_api_token().is_some();

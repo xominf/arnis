@@ -15,6 +15,7 @@ use crate::osm_parser::{
     point_in_ring, ProcessedElement, ProcessedMemberRole, ProcessedNode, ProcessedWay,
 };
 use crate::projection::ProjectionSpec;
+use crate::trees::region::LocalTrees;
 use colored::Colorize;
 use fnv::FnvHashMap;
 use rand::RngExt;
@@ -58,13 +59,38 @@ const CITY_BOX: (f64, f64, f64, f64) = (33.4265, -86.8489, 33.4888, -86.7681);
 const LAWN_M: f64 = 26.0;
 
 /// Smallest and largest outline taken for a house, in m²; smaller ones are garages and sheds.
-const HOUSE_M2: std::ops::RangeInclusive<f64> = 50.0..=420.0;
+const HOUSE_M2: std::ops::RangeInclusive<f64> = 50.0..=600.0;
 const GARAGE_M2: f64 = 18.0;
 /// Farthest a house stands from its street, in metres.
 const STREET_REACH_M: f64 = 60.0;
 /// Longest and shortest driveway laid, in metres.
 const DRIVEWAY_M: std::ops::RangeInclusive<f64> = 6.0..=45.0;
 
+/// Smallest outline taken for a public building, in m².
+const LANDMARK_M2: f64 = 120.0;
+/// A church's other buildings.
+const HALL: Landmark = &[
+    ("building", "civic"),
+    ("building:material", "brick"),
+    ("building:colour", "#976253"),
+];
+/// Width of a creek with none mapped, in metres.
+const CREEK_M: &str = "2";
+
+/// Metres between downtown's street trees, and the closest one stands to a street's middle.
+const TREE_GAP_M: f64 = 10.0;
+/// Closest a street tree stands to a crossing or the mouth of a drive, in metres.
+const MOUTH_M: f64 = 5.0;
+const STREET_TREE_M: f64 = 5.5;
+/// Downtown's street trees as genus and height: small shade trees, and flowering ones that
+/// stand for its crepe myrtles.
+const STREET_TREES: &[((&str, &str), u32)] = &[
+    (("Quercus", "7"), 35),
+    (("Acer", "6"), 30),
+    (("Cornus", "5"), 35),
+];
+
+const SALT_TREE: u64 = 0x4057_00D0_0000_0003;
 const SALT_STYLE: u64 = 0x4057_00D0_0000_0001;
 const SALT_DRIVE: u64 = 0x4057_00D0_0000_0002;
 
@@ -116,6 +142,28 @@ pub fn lawn_reach_m(lat: f64, lon: f64) -> Option<f64> {
     in_city(lat, lon).then_some(LAWN_M)
 }
 
+/// Marks a driveway laid here, drawn as pale concrete rather than as the road's asphalt.
+pub const PALE_DRIVEWAY: &str = "arnis:pale_driveway";
+
+/// Homewood's trees, where the ecoregion map has it with the high Appalachians: loblolly
+/// pine over oak, tulip poplar, sweetgum and southern magnolia, and a dogwood here and
+/// there, with sycamore and elm along the creeks.
+const TREES: LocalTrees = (
+    "ena:ENA - Appalachian Hardwoods!Castanea_dentata!Cornus_florida!Acer_saccharum!Tilia_americana*8;\
+     ena:ENA - Appalachian Hardwoods!Castanea_dentata!Acer_saccharum!Tilia_americana*3;\
+     ena:ENA - Southern Pine Flatwoods!Pinus_palustris!Prunus_caroliniana*6;\
+     fl:FL - Broadleaf Forest!Annona_glabra!Asimina_triloba!Bursera_simaruba!Chrysobalanus_icaco\
+     !Coccoloba_uvifera!Cornus_florida!Ficus_aurea!Metopium_toxiferum!Phoenix_canariensis\
+     !Quercus_laevis!Quercus_virginiana!Swietenia_mahagoni*6;\
+     ~ena:ENA - River & Lowland Hardwoods*8",
+    &[("VN+ Oaks", 5), ("VN+ Dark Oaks", 1), ("VN+ Pine", 2)],
+);
+
+/// The trees to plant round a place, if it is in the city.
+pub fn local_trees(lat: f64, lon: f64) -> Option<LocalTrees> {
+    in_city(lat, lon).then_some(TREES)
+}
+
 /// A wall as OSM would tag it: material, colour. No material for painted siding.
 type Wall = (Option<&'static str>, &'static str);
 const RED_BRICK: Wall = (Some("brick"), "#976253");
@@ -132,7 +180,7 @@ const PEACH_STUCCO: Wall = (Some("stucco"), "#d2b2a1");
 type Roof = (&'static str, &'static str);
 /// Asphalt shingle, dark grey to black.
 const SHINGLE: Roof = ("roof:material", "asphalt_shingle");
-const BROWN_SHINGLE: Roof = ("roof:colour", "#5a4030");
+const BROWN_SHINGLE: Roof = ("roof:colour", "#33211f");
 const GREY_SHINGLE: Roof = ("roof:colour", "#808080");
 const CLAY_TILE: Roof = ("roof:material", "roof_tiles");
 
@@ -301,6 +349,37 @@ fn is_untyped(tags: &HashMap<String, String>) -> bool {
         .any(|k| tags.contains_key(*k))
 }
 
+/// What a public building is by the point or grounds mapped where it stands, as tags.
+type Landmark = &'static [(&'static str, &'static str)];
+
+fn landmark(tags: &HashMap<String, String>) -> Option<Landmark> {
+    Some(match tags.get("amenity")?.as_str() {
+        "place_of_worship" => &[
+            ("building", "church"),
+            ("building:material", "brick"),
+            ("building:colour", "#976253"),
+            ("roof:shape", "gabled"),
+            ("roof:colour", "#54565c"),
+        ],
+        "school" => &[
+            ("building", "school"),
+            ("building:material", "brick"),
+            ("building:colour", "#976253"),
+        ],
+        "townhall" | "library" | "police" | "community_centre" => &[
+            ("building", "civic"),
+            ("building:material", "brick"),
+            ("building:colour", "#976253"),
+        ],
+        "fire_station" => &[
+            ("building", "fire_station"),
+            ("building:material", "brick"),
+            ("building:colour", "#976253"),
+        ],
+        _ => return None,
+    })
+}
+
 /// Land whose buildings are not homes.
 fn is_other_ground(tags: &HashMap<String, String>) -> bool {
     matches!(
@@ -437,6 +516,42 @@ impl Streets {
     }
 }
 
+/// Points on a grid, to ask whether one is near.
+struct Points {
+    cell: f64,
+    grid: FnvHashMap<(i32, i32), Vec<(f64, f64)>>,
+}
+
+impl Points {
+    /// For distances up to `cell`.
+    fn new(cell: f64) -> Self {
+        Self {
+            cell,
+            grid: FnvHashMap::default(),
+        }
+    }
+
+    fn key(&self, p: (f64, f64)) -> (i32, i32) {
+        (
+            (p.0 / self.cell).floor() as i32,
+            (p.1 / self.cell).floor() as i32,
+        )
+    }
+
+    fn add(&mut self, p: (f64, f64)) {
+        self.grid.entry(self.key(p)).or_default().push(p);
+    }
+
+    fn any_within(&self, p: (f64, f64), far: f64) -> bool {
+        let (cx, cz) = self.key(p);
+        (cx - 1..=cx + 1)
+            .flat_map(|x| (cz - 1..=cz + 1).map(move |z| (x, z)))
+            .filter_map(|c| self.grid.get(&c))
+            .flatten()
+            .any(|q| (q.0 - p.0).hypot(q.1 - p.1) < far)
+    }
+}
+
 /// Outlines on a grid, for the ones round a point.
 struct Outlines {
     rings: Vec<(u64, Ring)>,
@@ -530,6 +645,8 @@ fn driveway_way(house: u64, line: [(i32, i32); 2]) -> ProcessedElement {
         ("highway", "service"),
         ("service", "driveway"),
         ("surface", "concrete"),
+        ("width", "3"),
+        (PALE_DRIVEWAY, "yes"),
     ];
     ProcessedElement::Way(ProcessedWay {
         id,
@@ -577,19 +694,24 @@ fn fill(
 ) -> ([usize; 3], usize) {
     let streets = Streets::build(elements, scale);
     let (mut footprints, mut grounds) = (Vec::new(), Vec::new());
-    let (mut businesses, mut drives) = (Vec::new(), Vec::new());
+    let near = 25.0 * scale;
+    let (mut businesses, mut drives) = (Vec::new(), Points::new(near));
+    let (mut points, mut sites) = (Vec::new(), Vec::new());
     for e in elements.iter() {
         match e {
             ProcessedElement::Node(n) if is_business(&n.tags) => {
-                businesses.push((f64::from(n.x), f64::from(n.z)));
+                let at = (f64::from(n.x), f64::from(n.z));
+                businesses.push(at);
+                points.extend(landmark(&n.tags).map(|l| (at, l)));
             }
             ProcessedElement::Way(w) => {
                 if w.tags.contains_key("building") {
                     footprints.push((w.id, ring_of(&w.nodes)));
                 } else if is_other_ground(&w.tags) {
                     grounds.push((w.id, ring_of(&w.nodes)));
+                    sites.extend(landmark(&w.tags).map(|l| (w.id, l)));
                 } else if w.tags.get("service").map(String::as_str) == Some("driveway") {
-                    drives.extend(ring_of(&w.nodes));
+                    ring_of(&w.nodes).into_iter().for_each(|p| drives.add(p));
                 }
             }
             ProcessedElement::Relation(r) => {
@@ -614,6 +736,13 @@ fn fill(
     let grounds = Outlines::build(grounds);
     let hosts: std::collections::HashSet<u64> =
         businesses.iter().flat_map(|&p| buildings.at(p)).collect();
+
+    name_landmarks(
+        elements, scale, &quarter, &buildings, &grounds, &points, &sites,
+    );
+    narrow_creeks(elements, &quarter);
+    dress_shops(elements, &quarter);
+    let trees = street_trees(elements, scale, &streets, &buildings, &quarter);
 
     let mut counts = [0usize; 3];
     let mut laid = Vec::new();
@@ -646,11 +775,7 @@ fn fill(
             Kind::Outbuilding => 1,
             Kind::Shop => 2,
         }] += 1;
-        let near = 25.0 * scale;
-        let mapped = drives
-            .iter()
-            .any(|d| (d.0 - centre.0).hypot(d.1 - centre.1) < near);
-        if kind == Kind::House && !mapped {
+        if kind == Kind::House && !drives.any_within(centre, near) {
             let left = element_rng(way.id ^ SALT_DRIVE).random_bool(0.5);
             if let Some(line) = driveway(&ring, centre, street, &buildings, scale, left) {
                 laid.push(driveway_way(way.id, line));
@@ -658,8 +783,238 @@ fn fill(
         }
     }
     let drives = laid.len();
+    laid.extend(trees);
     elements.extend(laid);
     (counts, drives)
+}
+
+/// Types the untyped buildings a church, school or public office is mapped in, or whose
+/// grounds they stand on. Churches only build their largest as one: the rest are halls.
+fn name_landmarks(
+    elements: &mut [ProcessedElement],
+    scale: f64,
+    quarter: impl Fn((f64, f64)) -> Option<Quarter>,
+    buildings: &Outlines,
+    grounds: &Outlines,
+    points: &[((f64, f64), Landmark)],
+    sites: &[(u64, Landmark)],
+) {
+    let inside: HashMap<u64, Landmark> = points
+        .iter()
+        .flat_map(|&(p, l)| buildings.at(p).map(move |id| (id, l)))
+        .collect();
+    let sites: HashMap<u64, Landmark> = sites.iter().copied().collect();
+    let mut on_site: HashMap<u64, Vec<(f64, usize)>> = HashMap::new();
+    let set = |e: &mut ProcessedElement, tags: Landmark| {
+        if let ProcessedElement::Way(w) = e {
+            for (k, v) in tags {
+                if *k == "building" {
+                    w.tags.insert(k.to_string(), v.to_string());
+                } else {
+                    w.tags.entry(k.to_string()).or_insert_with(|| v.to_string());
+                }
+            }
+        }
+    };
+    for (i, e) in elements.iter_mut().enumerate() {
+        let ProcessedElement::Way(way) = &*e else {
+            continue;
+        };
+        if !is_untyped(&way.tags) || way.nodes.len() < 4 {
+            continue;
+        }
+        let (area, centre) = area_and_centre(&ring_of(&way.nodes));
+        if area < LANDMARK_M2 * scale * scale || quarter(centre).is_none() {
+            continue;
+        }
+        if let Some(l) = inside.get(&way.id) {
+            set(e, l);
+        } else if let Some(site) = grounds.at(centre).find(|id| sites.contains_key(id)) {
+            on_site.entry(site).or_default().push((area, i));
+        }
+    }
+    for (site, mut found) in on_site {
+        found.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let tags = sites[&site];
+        let church = tags.contains(&("building", "church"));
+        for (rank, &(_, i)) in found.iter().enumerate() {
+            if church && rank > 0 {
+                set(&mut elements[i], HALL);
+            } else {
+                set(&mut elements[i], tags);
+            }
+        }
+    }
+}
+
+/// Gives mapped shops with no material or colour the brick and stucco of downtown, and
+/// public buildings mapped only by what they house the brick of theirs.
+fn dress_shops(elements: &mut [ProcessedElement], quarter: impl Fn((f64, f64)) -> Option<Quarter>) {
+    for e in elements {
+        let ProcessedElement::Way(w) = e else {
+            continue;
+        };
+        let shop = matches!(
+            w.tags.get("building").map(String::as_str),
+            Some("commercial" | "retail" | "supermarket")
+        ) || (w.tags.get("building").map(String::as_str) == Some("yes")
+            && w.tags.contains_key("shop"));
+        let looks = w
+            .tags
+            .keys()
+            .any(|k| k.starts_with("building:col") || k.starts_with("building:mat"));
+        let public = (w.tags.get("building").map(String::as_str) == Some("yes"))
+            .then(|| landmark(&w.tags))
+            .flatten();
+        if !(shop || public.is_some())
+            || looks
+            || quarter(area_and_centre(&ring_of(&w.nodes)).1).is_none()
+        {
+            continue;
+        }
+        if let Some(public) = public {
+            for (k, v) in public {
+                if *k == "building" {
+                    w.tags.insert(k.to_string(), v.to_string());
+                } else {
+                    w.tags.entry(k.to_string()).or_insert_with(|| v.to_string());
+                }
+            }
+            continue;
+        }
+        let (material, colour) = pick(SHOPS, &mut element_rng(w.id ^ SALT_STYLE));
+        if let Some(material) = material {
+            w.tags
+                .insert("building:material".to_string(), material.to_string());
+        }
+        w.tags
+            .insert("building:colour".to_string(), colour.to_string());
+    }
+}
+
+/// Street trees along downtown's mapped sidewalks, on the curb side of each, clear of
+/// crossings, drives and buildings.
+fn street_trees(
+    elements: &[ProcessedElement],
+    scale: f64,
+    streets: &Streets,
+    buildings: &Outlines,
+    quarter: impl Fn((f64, f64)) -> Option<Quarter>,
+) -> Vec<ProcessedElement> {
+    let mut mouths = Points::new(MOUTH_M * scale);
+    let mut planted = Points::new(TREE_GAP_M * scale);
+    let mut walks: Vec<&ProcessedWay> = Vec::new();
+    for e in elements {
+        match e {
+            ProcessedElement::Node(n) => {
+                if n.tags.get("highway").map(String::as_str) == Some("crossing") {
+                    mouths.add((f64::from(n.x), f64::from(n.z)));
+                } else if n.tags.get("natural").map(String::as_str) == Some("tree") {
+                    planted.add((f64::from(n.x), f64::from(n.z)));
+                }
+            }
+            ProcessedElement::Way(w) => match w.tags.get("highway").map(String::as_str) {
+                Some("footway")
+                    if w.tags.get("footway").map(String::as_str) == Some("sidewalk") =>
+                {
+                    walks.push(w);
+                }
+                Some("service" | "footway" | "steps") => {
+                    let ring = ring_of(&w.nodes);
+                    for pair in ring.windows(2) {
+                        let (dx, dz) = (pair[1].0 - pair[0].0, pair[1].1 - pair[0].1);
+                        let steps = (dx.hypot(dz) / 3.0).ceil().max(1.0);
+                        for k in 0..=steps as i32 {
+                            let t = f64::from(k) / steps;
+                            mouths.add((pair[0].0 + dx * t, pair[0].1 + dz * t));
+                        }
+                    }
+                }
+                _ => {}
+            },
+            ProcessedElement::Relation(_) => {}
+        }
+    }
+    let mut trees = Vec::new();
+    for walk in walks {
+        for pair in ring_of(&walk.nodes).windows(2) {
+            let (dx, dz) = (pair[1].0 - pair[0].0, pair[1].1 - pair[0].1);
+            let len = dx.hypot(dz);
+            for k in 0..(len / scale) as i32 {
+                let t = (f64::from(k) + 0.5) * scale / len;
+                let on = (pair[0].0 + dx * t, pair[0].1 + dz * t);
+                if quarter(on) != Some(Quarter::Downtown)
+                    || planted.any_within(on, TREE_GAP_M * scale)
+                {
+                    continue;
+                }
+                let Some((street, _, far)) = streets.nearest(on) else {
+                    continue;
+                };
+                if far > 14.0 * scale || far < STREET_TREE_M * scale {
+                    continue;
+                }
+                // A step from the sidewalk's middle toward the curb.
+                let step = (1.5 * scale).min(far - STREET_TREE_M * scale) / far;
+                let at = (
+                    on.0 + (street.0 - on.0) * step,
+                    on.1 + (street.1 - on.1) * step,
+                );
+                let walled = [(-2.0, 0.0), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0)]
+                    .iter()
+                    .any(|o| {
+                        let p = (at.0 + o.0 * scale, at.1 + o.1 * scale);
+                        buildings.at(p).next().is_some()
+                    });
+                if walled || mouths.any_within(at, MOUTH_M * scale) {
+                    continue;
+                }
+                planted.add(on);
+                let id = walk.id ^ SALT_TREE ^ (trees.len() as u64) << 8;
+                let mut rng = element_rng(id);
+                let (genus, height) = pick(STREET_TREES, &mut rng);
+                let tags = [
+                    ("natural", "tree"),
+                    ("genus", genus),
+                    ("height", height),
+                    ("leaf_type", "broadleaved"),
+                ];
+                trees.push(ProcessedElement::Node(ProcessedNode {
+                    id,
+                    tags: tags
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                    x: at.0.round() as i32,
+                    z: at.1.round() as i32,
+                }));
+            }
+        }
+    }
+    trees
+}
+
+/// Homewood's creeks run between back yards, a stride or two across.
+fn narrow_creeks(
+    elements: &mut [ProcessedElement],
+    quarter: impl Fn((f64, f64)) -> Option<Quarter>,
+) {
+    for e in elements {
+        let ProcessedElement::Way(w) = e else {
+            continue;
+        };
+        if w.tags.get("waterway").map(String::as_str) != Some("stream")
+            || w.tags.contains_key("width")
+        {
+            continue;
+        }
+        let Some(mid) = w.nodes.get(w.nodes.len() / 2) else {
+            continue;
+        };
+        if quarter((f64::from(mid.x), f64::from(mid.z))).is_some() {
+            w.tags.insert("width".to_string(), CREEK_M.to_string());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -752,7 +1107,7 @@ mod tests {
             vec![("building", "church")],
             vec![("building", "yes"), ("name", "Dawson Hall")],
             vec![("building", "yes"), ("building:material", "stone")],
-            vec![("building", "yes"), ("amenity", "library")],
+            vec![("building", "yes"), ("amenity", "kindergarten")],
         ];
         for tags in tagged {
             let mut els = vec![street("residential"), block(2, 50, 15, 12, 10, &tags)];
@@ -790,6 +1145,99 @@ mod tests {
         assert_eq!(els[1].tags()["building"], "retail");
         let mut els = vec![street("residential"), block(2, 50, 15, 12, 10, YES)];
         assert_eq!(run(&mut els, Quarter::Downtown).0, [1, 0, 0]);
+    }
+
+    #[test]
+    fn a_church_point_makes_its_outline_a_church() {
+        let mut church = std::collections::HashMap::new();
+        church.insert("amenity".to_string(), "place_of_worship".to_string());
+        let mut els = vec![
+            way(1, &[(-50, 0), (100, 0)], &[("highway", "residential")]),
+            block(2, 0, 20, 20, 20, &[("building", "yes")]),
+            ProcessedElement::Node(ProcessedNode {
+                id: 3,
+                tags: church.into_iter().collect(),
+                x: 10,
+                z: 30,
+            }),
+        ];
+        run(&mut els, Quarter::Edgewood);
+        assert_eq!(els[1].tags()["building"], "church");
+        assert_eq!(els.len(), 3, "a church has no driveway laid");
+    }
+
+    #[test]
+    fn mapped_shops_take_brick_or_stucco_and_keep_their_own_looks() {
+        let plain = [("building", "commercial")];
+        let own = [("building", "retail"), ("building:colour", "#123456")];
+        let mut els = vec![
+            way(1, &[(-50, 0), (100, 0)], &[("highway", "tertiary")]),
+            block(2, 0, 20, 20, 20, &plain),
+            block(3, 40, 20, 20, 20, &own),
+        ];
+        run(&mut els, Quarter::Downtown);
+        assert!(els[1].tags().contains_key("building:material"));
+        assert_eq!(els[1].tags()["building"], "commercial");
+        assert_eq!(els[2].tags()["building:colour"], "#123456");
+        assert!(!els[2].tags().contains_key("building:material"));
+    }
+
+    #[test]
+    fn street_trees_line_downtown_sidewalks_clear_of_crossings_and_walls() {
+        let sidewalk = [("highway", "footway"), ("footway", "sidewalk")];
+        let mut els = vec![
+            way(1, &[(0, 0), (100, 0)], &[("highway", "tertiary")]),
+            way(2, &[(0, 8), (100, 8)], &sidewalk),
+            way(3, &[(50, -10), (50, 20)], &[("highway", "service")]),
+            block(4, 0, 12, 30, 20, &[("building", "commercial")]),
+        ];
+        let mut elsewhere = els.clone();
+        run(&mut els, Quarter::Downtown);
+        let trees: Vec<(i32, i32)> = els
+            .iter()
+            .filter_map(|e| match e {
+                ProcessedElement::Node(n) if n.tags["natural"] == "tree" => Some((n.x, n.z)),
+                _ => None,
+            })
+            .collect();
+        assert!((5..=10).contains(&trees.len()), "{trees:?}");
+        assert!(trees.iter().all(|t| (5..8).contains(&t.1)), "{trees:?}");
+        assert!(trees.iter().all(|t| (t.0 - 50).abs() >= 5), "{trees:?}");
+        run(&mut elsewhere, Quarter::Edgewood);
+        assert_eq!(elsewhere.len(), 4);
+    }
+
+    #[test]
+    fn creeks_are_narrow_unless_measured() {
+        let mut els = vec![
+            way(1, &[(0, 0), (10, 0), (20, 0)], &[("waterway", "stream")]),
+            way(
+                2,
+                &[(0, 9), (20, 9)],
+                &[("waterway", "stream"), ("width", "6")],
+            ),
+        ];
+        run(&mut els, Quarter::Edgewood);
+        assert_eq!(els[0].tags()["width"], CREEK_M);
+        assert_eq!(els[1].tags()["width"], "6");
+    }
+
+    #[test]
+    fn the_town_mix_resolves_in_the_tree_packs() {
+        assert!(local_trees(33.4720, -86.8040).is_some());
+        assert!(local_trees(33.5186, -86.8104).is_none());
+        for part in TREES.0.split(';') {
+            let community = part.trim_start_matches('~').split_once(':').unwrap().1;
+            let name = community.split(['!', '*']).next().unwrap();
+            let pack = part.trim_start_matches('~').split(':').next().unwrap();
+            let manifest = crate::trees::tree_pack::TreePackSource::embedded(pack)
+                .realm_manifest()
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&manifest).contains(&format!("\"{name}\"")),
+                "{part}"
+            );
+        }
     }
 
     #[test]
