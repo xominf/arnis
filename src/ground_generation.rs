@@ -434,6 +434,7 @@ pub fn generate_ground_region(
             };
             // Dwellings' gardens, worked out on the chunk's first built-up column.
             let mut gardens: Option<Option<Box<[bool; 256]>>> = None;
+            let mut verges: Option<Option<Box<[bool; 256]>>> = None;
             // Fallen rock is only looked for where the relief could hold a cliff.
             let talus_field = (terrain_enabled && planetary_body.is_none())
                 .then(|| {
@@ -880,6 +881,25 @@ pub fn generate_ground_region(
                                                 rock == terrain_surface::Rock::Red,
                                                 lawn.is_some(),
                                             )
+                                        }
+                                        land_cover::LC_BUILT_UP
+                                            if lawn.is_some()
+                                                && verges
+                                                    .get_or_insert_with(|| {
+                                                        verge_columns(
+                                                            editor,
+                                                            building_footprints,
+                                                            args.scale,
+                                                            chunk_x,
+                                                            chunk_z,
+                                                        )
+                                                    })
+                                                    .as_ref()
+                                                    .is_some_and(|v| {
+                                                        v[((z & 15) * 16 + (x & 15)) as usize]
+                                                    }) =>
+                                        {
+                                            (GRASS_BLOCK, DIRT)
                                         }
                                         land_cover::LC_BUILT_UP if street_here => {
                                             (pavement_block(x, z), STONE)
@@ -2129,6 +2149,44 @@ fn garden_columns(
                     any = true;
                 }
             }
+        }
+    }
+    any.then_some(out)
+}
+
+/// How far from any building a highway's verge begins, in metres, where the land cover map
+/// has the whole street as built-up.
+const VERGE_M: f64 = 16.0;
+
+/// A chunk's grass verges, if any: open ground off paving, away from every building and off
+/// commercial land, such as the median and the banks of a divided highway.
+fn verge_columns(
+    editor: &WorldEditor,
+    footprints: &BuildingFootprintBitmap,
+    scale: f64,
+    chunk_x: i32,
+    chunk_z: i32,
+) -> Option<Box<[bool; 256]>> {
+    // Within the halo a piece of a One World knows past its seam.
+    let far = ((VERGE_M * scale).round() as i32).clamp(1, crate::one_world::PIECE_HALO_BLOCKS - 1);
+    let side = (16 + 2 * far) as usize;
+    let (x0, z0) = (chunk_x << 4, chunk_z << 4);
+    let built = GridSums::of_mask(side, x0 - far, z0 - far, Some(footprints));
+    let sealed = GridSums::of_mask(side, x0 - far, z0 - far, editor.sealed_surface());
+    let land = editor.garden_land();
+    let mut out = Box::new([false; 256]);
+    let mut any = false;
+    for lz in 0..16 {
+        for lx in 0..16 {
+            let (gx, gz) = ((lx + far) as usize, (lz + far) as usize);
+            if built.any_around(gx, gz, far as usize)
+                || sealed.any_around(gx, gz, 1)
+                || land.is_some_and(|l| l.grounds.contains(x0 + lx, z0 + lz))
+            {
+                continue;
+            }
+            out[(lz * 16 + lx) as usize] = true;
+            any = true;
         }
     }
     any.then_some(out)
@@ -3858,6 +3916,23 @@ mod tests {
 
     /// School grounds stay paved round a dwelling, but a house mapped there, a
     /// caretaker's or a rectory, keeps its garden; ground away from it stays paved.
+    #[test]
+    fn verges_lie_off_paving_and_away_from_buildings() {
+        let bbox = XZBBox::rect_from_xz_lengths(63.0, 63.0).unwrap();
+        // A carriageway along x 4, and a shop far to the east of it.
+        let street: Vec<(i32, i32)> = (0..64).map(|z| (4, z)).collect();
+        let editor = garden_editor(&bbox, &street);
+        let mut footprints = BuildingFootprintBitmap::new(&bbox);
+        for z in 0..64 {
+            footprints.set(28, z);
+        }
+        let verge = verge_columns(&editor, &footprints, 1.0, 0, 0).expect("a verge");
+        let at = |x: usize| verge[8 * 16 + x];
+        assert!(!at(4) && !at(5), "the street and its kerb");
+        assert!(at(6) && at(11), "the bank beside it");
+        assert!(!at(12), "the shop's forecourt");
+    }
+
     #[test]
     fn a_house_in_school_grounds_keeps_its_garden() {
         use crate::osm_parser::ProcessedElement;

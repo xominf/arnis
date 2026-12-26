@@ -9,7 +9,7 @@
 //! nothing outside the city limits is touched.
 
 use crate::args::Args;
-use crate::coordinate_system::geographic::LLBBox;
+use crate::coordinate_system::geographic::{LLBBox, LLPoint};
 use crate::deterministic_rng::element_rng;
 use crate::element_processing::vulcan;
 use crate::osm_parser::{
@@ -118,6 +118,12 @@ pub const FRONT_WALK: &str = "arnis:front_walk";
 /// Wikidata's Vulcan.
 const VULCAN: &str = "Q7943500";
 
+/// Marks the area of the town centre, whose open ground stays paved.
+pub const TOWN_CENTRE: &str = "arnis:town_centre";
+/// 18th Street South and the streets either side, SoHo and City Hall: south, west, north, east.
+const CENTRE: (f64, f64, f64, f64) = (33.4775, -86.7940, 33.4825, -86.7887);
+
+const SALT_CENTRE: u64 = 0x4057_00D0_0000_0010;
 const SALT_STOREYS: u64 = 0x4057_00D0_0000_0005;
 const SALT_LAWN: u64 = 0x4057_00D0_0000_0004;
 const SALT_TREE: u64 = 0x4057_00D0_0000_0003;
@@ -773,6 +779,15 @@ pub fn fill_gaps(args: &Args, llbbox: &LLBBox, elements: &mut Vec<ProcessedEleme
         return;
     };
     let geo = |(x, z): (f64, f64)| transformer.untransform_point_f64(x, z);
+    let (s, w, n, e) = CENTRE;
+    let corners = [(n, w), (n, e), (s, e), (s, w), (n, w)].map(|(lat, lon)| {
+        LLPoint::new(lat, lon)
+            .ok()
+            .map(|p| transformer.transform_point(p))
+    });
+    if let [Some(a), Some(b), Some(c), Some(d), Some(_)] = corners {
+        elements.push(centre_way([a, b, c, d].map(|p| (p.x, p.z))));
+    }
     let (counts, drives) = fill(elements, args.scale, |p| {
         let (lat, lon) = geo(p);
         quarter_at(lat, lon)
@@ -786,6 +801,23 @@ pub fn fill_gaps(args: &Args, llbbox: &LLBBox, elements: &mut Vec<ProcessedEleme
             drives
         );
     }
+}
+
+/// The town centre as an area, for the ground to read.
+fn centre_way(corners: [(i32, i32); 4]) -> ProcessedElement {
+    let node = |i: usize| ProcessedNode {
+        id: SALT_CENTRE ^ (i % 4) as u64,
+        tags: Default::default(),
+        x: corners[i % 4].0,
+        z: corners[i % 4].1,
+    };
+    ProcessedElement::Way(ProcessedWay {
+        id: SALT_CENTRE,
+        nodes: (0..5).map(node).collect(),
+        tags: [(TOWN_CENTRE.to_string(), "yes".to_string())]
+            .into_iter()
+            .collect(),
+    })
 }
 
 /// Marks the statue of Vulcan, just north of the city limits on Red Mountain and seen from

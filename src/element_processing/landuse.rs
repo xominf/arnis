@@ -805,7 +805,7 @@ fn keeps_no_gardens(tags: &std::collections::HashMap<String, String>) -> bool {
     ) || matches!(
         tags.get("amenity").map(String::as_str),
         Some("school" | "college" | "university" | "hospital" | "clinic" | "townhall")
-    )
+    ) || tags.contains_key(crate::homewood::TOWN_CENTRE)
 }
 
 /// What the gardens read of the land, from the element list on their coarse grid: the
