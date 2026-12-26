@@ -988,6 +988,7 @@ fn fill(
         elements, scale, &quarter, &buildings, &grounds, &points, &sites,
     );
     narrow_creeks(elements, &quarter);
+    grass_fields(elements, &quarter);
     dress_shops(elements, scale, &quarter);
     let steeples = steeples(elements, scale, &streets, &quarter);
     let trees = street_trees(elements, scale, &streets, &buildings, &quarter);
@@ -1512,6 +1513,30 @@ fn street_trees(
     trees
 }
 
+/// Grass on the ball fields mapped with the ground for a surface, which would be bare dirt.
+fn grass_fields(
+    elements: &mut [ProcessedElement],
+    quarter: impl Fn((f64, f64)) -> Option<Quarter>,
+) {
+    for e in elements {
+        let ProcessedElement::Way(w) = e else {
+            continue;
+        };
+        let is = |key: &str, values: &[&str]| {
+            w.tags
+                .get(key)
+                .is_some_and(|v| values.contains(&v.as_str()))
+        };
+        if is("leisure", &["pitch"])
+            && is("sport", &["soccer", "american_football"])
+            && is("surface", &["ground"])
+            && quarter(area_and_centre(&ring_of(&w.nodes)).1).is_some()
+        {
+            w.tags.insert("surface".to_string(), "grass".to_string());
+        }
+    }
+}
+
 /// Homewood's creeks run between back yards, a stride or two across.
 fn narrow_creeks(
     elements: &mut [ProcessedElement],
@@ -1635,6 +1660,22 @@ mod tests {
             assert_eq!(quarter_at(lat, lon), None, "{lat}, {lon}");
             assert_eq!(lawn_reach_m(lat, lon), None);
         }
+    }
+
+    #[test]
+    fn a_soccer_field_on_the_ground_is_grass() {
+        let field = |id, sport| {
+            let tags = [
+                ("leisure", "pitch"),
+                ("sport", sport),
+                ("surface", "ground"),
+            ];
+            block(id, 0, 0, 60, 100, &tags)
+        };
+        let mut els = vec![field(2, "soccer"), field(3, "baseball")];
+        run(&mut els, Quarter::Edgewood);
+        assert_eq!(els[0].tags()["surface"], "grass");
+        assert_eq!(els[1].tags()["surface"], "ground");
     }
 
     #[test]
