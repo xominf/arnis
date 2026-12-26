@@ -112,6 +112,9 @@ const FLATS_NEAR_M: f64 = 85.0;
 /// Marks a building whose grounds are lawn, though it is too large for a house's garden.
 pub const LAWN_GROUNDS: &str = "arnis:lawn_grounds";
 
+/// Marks a house with a walk from its front door to the street and shrubs along its front.
+pub const FRONT_WALK: &str = "arnis:front_walk";
+
 /// Wikidata's Vulcan.
 const VULCAN: &str = "Q7943500";
 
@@ -347,6 +350,7 @@ fn dress(tags: &mut HashMap<String, String>, id: u64, kind: Kind, quarter: Quart
     fill("building:colour", colour);
     fill(roof_key, roof);
     fill("roof:shape", if hipped { "hipped" } else { "gabled" });
+    fill(FRONT_WALK, "yes");
 }
 
 /// A height nobody mapped: Overture's, estimated from the air.

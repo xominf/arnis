@@ -14,6 +14,9 @@ use crate::element_processing::subprocessor::interior::InteriorUseIndex;
 use crate::floodfill_cache::{CoordinateBitmap, FloodFillCache};
 use crate::osm_parser::{ProcessedElement, ProcessedWay};
 
+/// The deepest front yard of a Homewood house, in metres.
+const YARD_M: f64 = 32.0;
+
 /// Farthest outward distance sampled when testing for a fronting street.
 fn street_setback_max(scale: f64) -> i32 {
     ((8.0 * scale).round() as i32).clamp(8, 24)
@@ -737,7 +740,15 @@ pub fn compute_stepped_facade_plan(
         return FacadePlan::empty();
     }
     let outward = outward_side(&element.nodes);
-    let setback_max = street_setback_max(scale) + inset;
+    // A Homewood house looks out over its whole front yard, and its own driveway, laid
+    // close beside it, is no street to it.
+    let yard = element.tags.contains_key(crate::homewood::FRONT_WALK);
+    let setback_max = if yard {
+        (YARD_M * scale).round() as i32
+    } else {
+        street_setback_max(scale)
+    } + inset;
+    let drive = |x: i32, z: i32| yard && ctx.streets.is_some_and(|s| s.rank(x, z) == 3);
     let (reach, gap_max) = (paved_reach(scale), paved_gap(scale));
 
     let mut segments: Vec<Option<SegmentFacade>> = Vec::new();
@@ -836,7 +847,7 @@ pub fn compute_stepped_facade_plan(
                 // As before the ranking: the first road within the setback, short of a neighbour.
                 for d in 1..=setback_max {
                     let (px, pz) = (bx + nx * d, bz + nz * d);
-                    if ctx.road_mask.contains(px, pz) {
+                    if ctx.road_mask.contains(px, pz) && !drive(px, pz) {
                         way_hits += 1;
                         way_dist = Some(way_dist.map_or(d, |w: i32| w.min(d)));
                         break;

@@ -42,6 +42,7 @@ use row_houses::RowKit;
 pub use row_houses::RowRuns;
 mod composition;
 mod facade_kit;
+mod front_walk;
 pub mod levels_around;
 mod outbuildings;
 mod porches;
@@ -21484,6 +21485,18 @@ pub fn generate_buildings(
             // A neighbour built later writes its walls only into empty cells.
             &|x, z| ctx.building_footprints.contains(x, z) && !own_fill.contains(&(x, z)),
         );
+    }
+    if config.is_ground_level && element.tags.contains_key(crate::homewood::FRONT_WALK) {
+        if let Some(plan) = entrance_plans.first() {
+            front_walk::generate(
+                editor,
+                plan,
+                (args.scale, element.id),
+                &|x, z| own_fill.contains(&(x, z)),
+                &|x, z| ctx.road_mask.contains(x, z),
+                &|x, z| ctx.building_footprints.contains(x, z) && !own_fill.contains(&(x, z)),
+            );
+        }
     }
     // A mapped entrance node sets a door of its own where it was mapped,
     // which the stepped wall no longer overwrites: the building's door
