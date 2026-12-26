@@ -65,6 +65,7 @@ const HOUSE_M2: std::ops::RangeInclusive<f64> = 50.0..=600.0;
 const GARAGE_M2: f64 = 18.0;
 /// Farthest a house stands from its street, in metres.
 const STREET_REACH_M: f64 = 60.0;
+const M_PER_DEGREE: f64 = 111_195.0;
 /// Longest and shortest driveway laid, in metres.
 const DRIVEWAY_M: std::ops::RangeInclusive<f64> = 6.0..=45.0;
 
@@ -829,10 +830,18 @@ pub fn fill_gaps(args: &Args, llbbox: &LLBBox, elements: &mut Vec<ProcessedEleme
     if let [Some(a), Some(b), Some(c), Some(d), Some(_)] = corners {
         elements.push(centre_way([a, b, c, d].map(|p| (p.x, p.z))));
     }
-    let (counts, drives) = fill(elements, args.scale, |p| {
+    let quarter = |p| {
         let (lat, lon) = geo(p);
         quarter_at(lat, lon)
-    });
+    };
+    // Streets wholly past the area's edge are not among the elements.
+    let at_edge = |p| {
+        let (lat, lon) = geo(p);
+        let north = (lat - min.lat()).min(max.lat() - lat) * M_PER_DEGREE;
+        let east = (lon - min.lng()).min(max.lng() - lon) * M_PER_DEGREE * lat.to_radians().cos();
+        north.min(east) < STREET_REACH_M
+    };
+    let (counts, drives) = fill(elements, args.scale, quarter, at_edge);
     if counts.iter().any(|&c| c > 0) {
         println!(
             "  Homewood: styled {} houses, {} garages and sheds and {} shops, laid {} driveways",
@@ -926,6 +935,7 @@ fn fill(
     elements: &mut Vec<ProcessedElement>,
     scale: f64,
     quarter: impl Fn((f64, f64)) -> Option<Quarter>,
+    at_edge: impl Fn((f64, f64)) -> bool,
 ) -> ([usize; 3], usize) {
     let streets = Streets::build(elements, scale);
     let (mut footprints, mut grounds) = (Vec::new(), Vec::new());
@@ -997,9 +1007,11 @@ fn fill(
         let Some(quarter) = quarter(centre) else {
             continue;
         };
-        let Some((street, home_street, _)) = streets.nearest(centre) else {
+        let street = streets.nearest(centre);
+        if street.is_none() && !at_edge(centre) {
             continue;
-        };
+        }
+        let home_street = street.is_none_or(|s| s.1);
         let kind = if way.tags["building"] == "yes" {
             kind_of(quarter, area_m2, home_street)
         } else {
@@ -1021,9 +1033,9 @@ fn fill(
         }] += 1;
         if kind == Kind::House && !drives.any_within(centre, near) {
             let left = element_rng(way.id ^ SALT_DRIVE).random_bool(0.5);
-            if let Some(line) = driveway(&ring, centre, street, &buildings, scale, left) {
-                laid.push(driveway_way(way.id, line));
-            }
+            let line =
+                street.and_then(|(at, ..)| driveway(&ring, centre, at, &buildings, scale, left));
+            laid.extend(line.map(|line| driveway_way(way.id, line)));
         }
     }
     let drives = laid.len();
@@ -1600,7 +1612,7 @@ mod tests {
     const YES: &[(&str, &str)] = &[("building", "yes")];
 
     fn run(elements: &mut Vec<ProcessedElement>, q: Quarter) -> ([usize; 3], usize) {
-        fill(elements, 1.0, |_| Some(q))
+        fill(elements, 1.0, |_| Some(q), |_| false)
     }
 
     #[test]
@@ -1623,6 +1635,16 @@ mod tests {
             assert_eq!(quarter_at(lat, lon), None, "{lat}, {lon}");
             assert_eq!(lawn_reach_m(lat, lon), None);
         }
+    }
+
+    #[test]
+    fn a_house_by_the_areas_edge_needs_no_street() {
+        let mut els = vec![block(2, 5, 15, 12, 10, YES), block(3, 300, 15, 12, 10, YES)];
+        let edge = |p: (f64, f64)| p.0 < STREET_REACH_M;
+        let (counts, drives) = fill(&mut els, 1.0, |_| Some(Quarter::Edgewood), edge);
+        assert_eq!((counts, drives), ([1, 0, 0], 0));
+        assert_eq!(els[0].tags()["building"], "house");
+        assert_eq!(els[1].tags()["building"], "yes");
     }
 
     #[test]
@@ -1727,7 +1749,8 @@ mod tests {
         assert_eq!(beside[1].tags()["building"], "church");
         run(&mut els, Quarter::Edgewood);
         assert_eq!(els[1].tags()["building"], "church");
-        assert_eq!(els.len(), 3, "a church has no driveway laid");
+        assert_eq!(els.len(), 4, "a steeple, and no driveway");
+        assert!(els[3].tags().contains_key(steeple::TAG));
     }
 
     #[test]
@@ -1829,7 +1852,7 @@ mod tests {
             .map(|i| block(i, i as i32 * 25, 0, 15, 50, &[("building", "yes")]))
             .chain([block(9, 400, 0, 15, 50, &[("building", "yes")])])
             .collect();
-        fill(&mut els, 1.0, |_| Some(Quarter::Edgewood));
+        fill(&mut els, 1.0, |_| Some(Quarter::Edgewood), |_| false);
         assert_eq!(els[0].tags()["building"], "apartments");
         assert!(els[0].tags().contains_key(LAWN_GROUNDS));
         assert_eq!(els[4].tags()["building"], "yes");
