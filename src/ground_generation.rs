@@ -878,6 +878,7 @@ pub fn generate_ground_region(
                                                 z,
                                                 climate,
                                                 rock == terrain_surface::Rock::Red,
+                                                lawn.is_some(),
                                             )
                                         }
                                         land_cover::LC_BUILT_UP if street_here => {
@@ -2133,12 +2134,19 @@ fn garden_columns(
     any.then_some(out)
 }
 
-/// Surface of a garden: the climate's own ground, else a lawn worn bare in patches.
-fn garden_surface(x: i32, z: i32, climate: crate::climate::Climate, red: bool) -> (Block, Block) {
+/// Surface of a garden: the climate's own ground, else a lawn worn bare in patches, few of them
+/// where lawns are well `tended`.
+fn garden_surface(
+    x: i32,
+    z: i32,
+    climate: crate::climate::Climate,
+    red: bool,
+    tended: bool,
+) -> (Block, Block) {
     if let Some(p) = climate.surface_palette(land_cover::LC_GRASSLAND, x, z, red) {
         return p;
     }
-    if ground_noise(x, z, 6, SALT_GARDEN) < 0.07 {
+    if ground_noise(x, z, 6, SALT_GARDEN) < if tended { 0.02 } else { 0.07 } {
         (COARSE_DIRT, DIRT)
     } else {
         (GRASS_BLOCK, DIRT)
@@ -4288,7 +4296,7 @@ mod tests {
         let mut lawn = 0;
         for x in 0..200 {
             for z in 0..200 {
-                let (top, under) = garden_surface(x * 2, z * 2, Climate::Temperate, false);
+                let (top, under) = garden_surface(x * 2, z * 2, Climate::Temperate, false, false);
                 assert!(top == GRASS_BLOCK || top == COARSE_DIRT);
                 assert_eq!(under, DIRT);
                 lawn += i32::from(top == GRASS_BLOCK);
@@ -4296,7 +4304,7 @@ mod tests {
         }
         assert!(lawn > 36_000, "{lawn} of 40000 lawn");
         // A desert garden is its own dry ground, as the climate lays it.
-        let dry = garden_surface(10, 10, Climate::HotDesert, false);
+        let dry = garden_surface(10, 10, Climate::HotDesert, false, false);
         assert_eq!(
             Some(dry),
             Climate::HotDesert.surface_palette(land_cover::LC_GRASSLAND, 10, 10, false)
