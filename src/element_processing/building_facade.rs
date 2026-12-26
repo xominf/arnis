@@ -847,7 +847,11 @@ pub fn compute_stepped_facade_plan(
                 // As before the ranking: the first road within the setback, short of a neighbour.
                 for d in 1..=setback_max {
                     let (px, pz) = (bx + nx * d, bz + nz * d);
-                    if ctx.road_mask.contains(px, pz) && !drive(px, pz) {
+                    // A yard's street may lie past the area's edge, where the mask ends.
+                    if (ctx.road_mask.contains(px, pz)
+                        || yard && ctx.streets.is_some_and(|s| s.is_front(px, pz)))
+                        && !drive(px, pz)
+                    {
                         way_hits += 1;
                         way_dist = Some(way_dist.map_or(d, |w: i32| w.min(d)));
                         break;

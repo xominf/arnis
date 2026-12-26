@@ -21493,7 +21493,9 @@ pub fn generate_buildings(
                 plan,
                 (args.scale, element.id),
                 &|x, z| own_fill.contains(&(x, z)),
-                &|x, z| ctx.road_mask.contains(x, z),
+                &|x, z| {
+                    ctx.road_mask.contains(x, z) || ctx.streets.is_some_and(|s| s.is_front(x, z))
+                },
                 &|x, z| ctx.building_footprints.contains(x, z) && !own_fill.contains(&(x, z)),
             );
         }
