@@ -104,6 +104,14 @@ const FLATS_ROOF_M2: f64 = 1200.0;
 /// Shops from here up, in m², are supermarkets and the like: one tall storey.
 const WIDE_SHOP_M2: f64 = 1500.0;
 
+/// Footprints of the blocks of a garden apartment complex, and how many others stand how
+/// near one, centre to centre.
+const FLATS_M2: std::ops::RangeInclusive<f64> = 450.0..=2200.0;
+const FLATS_NEAR: usize = 3;
+const FLATS_NEAR_M: f64 = 85.0;
+/// Marks a building whose grounds are lawn, though it is too large for a house's garden.
+pub const LAWN_GROUNDS: &str = "arnis:lawn_grounds";
+
 /// Wikidata's Vulcan.
 const VULCAN: &str = "Q7943500";
 
@@ -625,12 +633,16 @@ impl Points {
     }
 
     fn any_within(&self, p: (f64, f64), far: f64) -> bool {
+        self.within(p, far).next().is_some()
+    }
+
+    fn within(&self, p: (f64, f64), far: f64) -> impl Iterator<Item = &(f64, f64)> + '_ {
         let (cx, cz) = self.key(p);
         (cx - 1..=cx + 1)
-            .flat_map(|x| (cz - 1..=cz + 1).map(move |z| (x, z)))
+            .flat_map(move |x| (cz - 1..=cz + 1).map(move |z| (x, z)))
             .filter_map(|c| self.grid.get(&c))
             .flatten()
-            .any(|q| (q.0 - p.0).hypot(q.1 - p.1) < far)
+            .filter(move |q| (q.0 - p.0).hypot(q.1 - p.1) < far)
     }
 }
 
@@ -865,6 +877,7 @@ fn fill(
     let hosts: std::collections::HashSet<u64> =
         businesses.iter().flat_map(|&p| buildings.at(p)).collect();
 
+    find_flats(elements, scale, &quarter, &grounds, &hosts);
     dress_campus(elements, scale, &quarter);
     name_landmarks(
         elements, scale, &quarter, &buildings, &grounds, &points, &sites,
@@ -923,8 +936,48 @@ fn fill(
     (counts, drives)
 }
 
+/// Types the blocks of the garden apartment complexes, along Valley Avenue and Lakeshore
+/// above all, that come from the building data as nothing but outlines: large, no
+/// business in them, on no business's land, and several alike together.
+fn find_flats(
+    elements: &mut [ProcessedElement],
+    scale: f64,
+    quarter: impl Fn((f64, f64)) -> Option<Quarter>,
+    grounds: &Outlines,
+    hosts: &std::collections::HashSet<u64>,
+) {
+    let mut blocks = Vec::new();
+    let mut all = Points::new(FLATS_NEAR_M * scale);
+    for (i, e) in elements.iter().enumerate() {
+        let ProcessedElement::Way(w) = e else {
+            continue;
+        };
+        let yes = w.tags.get("building").map(String::as_str) == Some("yes");
+        if !yes || !is_untyped(&w.tags) || w.nodes.len() < 4 || hosts.contains(&w.id) {
+            continue;
+        }
+        let (area, centre) = area_and_centre(&ring_of(&w.nodes));
+        if FLATS_M2.contains(&(area / (scale * scale)))
+            && quarter(centre).is_some_and(|q| q != Quarter::Downtown)
+            && grounds.at(centre).next().is_none()
+        {
+            blocks.push((i, centre));
+            all.add(centre);
+        }
+    }
+    for (i, centre) in blocks {
+        // The block itself is among them.
+        if all.within(centre, FLATS_NEAR_M * scale).count() > FLATS_NEAR {
+            if let ProcessedElement::Way(w) = &mut elements[i] {
+                w.tags
+                    .insert("building".to_string(), "apartments".to_string());
+            }
+        }
+    }
+}
+
 /// Dresses the halls on Samford's grounds, most of them mapped by name alone, and sows the
-/// lawns between them, which the land cover map has as built-up.
+/// lawns between them, which the land cover map has as built-up; the schools' lawns too.
 fn dress_campus(
     elements: &mut Vec<ProcessedElement>,
     scale: f64,
@@ -935,8 +988,9 @@ fn dress_campus(
         let ProcessedElement::Way(w) = e else {
             continue;
         };
+        let amenity = w.tags.get("amenity").map(String::as_str);
         if w.tags.contains_key("building")
-            || w.tags.get("amenity").map(String::as_str) != Some("university")
+            || !matches!(amenity, Some("university" | "school"))
             || w.nodes.first().map(|n| (n.x, n.z)) != w.nodes.last().map(|n| (n.x, n.z))
             || w.nodes.len() < 4
         {
@@ -946,7 +1000,9 @@ fn dress_campus(
         if quarter(area_and_centre(&ring).1).is_none() {
             continue;
         }
-        rings.push((w.id, ring));
+        if amenity == Some("university") {
+            rings.push((w.id, ring));
+        }
         lawns.push(ProcessedElement::Way(ProcessedWay {
             id: w.id ^ SALT_LAWN,
             nodes: w.nodes.clone(),
@@ -954,9 +1010,6 @@ fn dress_campus(
                 .into_iter()
                 .collect(),
         }));
-    }
-    if rings.is_empty() {
-        return;
     }
     let grounds = Outlines::build(rings);
     for e in elements.iter_mut() {
@@ -1116,6 +1169,7 @@ fn dress_shops(
         }
         // Homewood's garden apartments; the tall blocks are downtown.
         if flats && place != Quarter::Downtown {
+            w.tags.insert(LAWN_GROUNDS.to_string(), "yes".to_string());
             let mut rng = element_rng(w.id ^ SALT_STYLE);
             if !w.tags.contains_key("height") && !w.tags.contains_key("building:levels") {
                 let levels = pick(&[("2", 65), ("3", 35)], &mut rng);
@@ -1547,6 +1601,18 @@ mod tests {
             storeys(&[("height", "9")], 12),
             (None, Some("9".to_string()))
         );
+    }
+
+    #[test]
+    fn large_blocks_together_are_apartments_on_lawn() {
+        let mut els: Vec<_> = (0..4)
+            .map(|i| block(i, i as i32 * 25, 0, 15, 50, &[("building", "yes")]))
+            .chain([block(9, 400, 0, 15, 50, &[("building", "yes")])])
+            .collect();
+        fill(&mut els, 1.0, |_| Some(Quarter::Edgewood));
+        assert_eq!(els[0].tags()["building"], "apartments");
+        assert!(els[0].tags().contains_key(LAWN_GROUNDS));
+        assert_eq!(els[4].tags()["building"], "yes");
     }
 
     #[test]

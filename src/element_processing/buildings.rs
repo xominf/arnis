@@ -23572,7 +23572,9 @@ fn has_garden_grounds(
     storeys: f64,
     home: Home<impl FnOnce() -> bool>,
 ) -> bool {
-    storeys < TALL_STOREYS && home.footprint_m2 <= 800.0 && is_home(category, tags, home)
+    storeys < TALL_STOREYS
+        && (tags.contains_key(crate::homewood::LAWN_GROUNDS)
+            || home.footprint_m2 <= 800.0 && is_home(category, tags, home))
 }
 
 fn multiply_scale(value: i32, scale_factor: f64) -> i32 {
