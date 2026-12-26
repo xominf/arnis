@@ -814,17 +814,35 @@ fn mark_vulcan(elements: &mut [ProcessedElement], scale: f64) {
         }
         let (_, centre) = area_and_centre(&ring_of(&w.nodes));
         if (centre.0 - at.0).hypot(centre.1 - at.1) < 12.0 * scale {
-            for (k, v) in [
-                ("building:material", "sandstone"),
-                ("building:colour", "#c8b48c"),
-            ] {
+            let lift = w.tags.get("highway").map(String::as_str) == Some("elevator");
+            let cladding = if lift {
+                [
+                    ("building:material", "concrete"),
+                    ("building:colour", "#9a9a94"),
+                ]
+            } else {
+                [
+                    ("building:material", "sandstone"),
+                    ("building:colour", "#c8b48c"),
+                ]
+            };
+            for (k, v) in cladding {
                 w.tags.entry(k.to_string()).or_insert_with(|| v.to_string());
             }
-            // The entrance hall round the tower's foot, which carries the statue's name.
-            if !part && !w.tags.contains_key("height") {
+            // The low hall round the shaft's foot carries the statue's name and no height; the
+            // lift stands free beside the shaft and goes up to the balcony.
+            let height = if lift { "37" } else { "5" };
+            let sized = w.tags.contains_key("building:levels")
+                || (w.tags.contains_key("height") && estimated_height_m(&w.tags).is_none());
+            if !part && !sized {
+                w.tags.insert("height".to_string(), height.to_string());
+                // The shaft is the tower; drawn as one, the hall would rise with it.
+                w.tags.remove("man_made");
+                w.tags.remove("tower:type");
+                w.tags.insert("building".to_string(), "civic".to_string());
                 w.tags
-                    .entry("building:levels".to_string())
-                    .or_insert_with(|| "1".to_string());
+                    .entry("roof:shape".to_string())
+                    .or_insert_with(|| "flat".to_string());
             }
         }
     }
@@ -1633,11 +1651,22 @@ mod tests {
                 x: 4,
                 z: 4,
             }),
+            block(
+                4,
+                -3,
+                -3,
+                14,
+                14,
+                &[("building", "yes"), ("man_made", "tower")],
+            ),
         ];
         mark_vulcan(&mut els, 1.0);
         assert!(els[2].tags().contains_key(vulcan::TAG));
         assert_eq!(els[0].tags()["building:material"], "sandstone");
         assert!(!els[1].tags().contains_key("building:material"));
+        // The shaft keeps its height; the hall round its foot is low.
+        assert_eq!(els[0].tags()["height"], "37");
+        assert_eq!(els[3].tags()["height"], "5");
     }
 
     #[test]
