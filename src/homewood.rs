@@ -23,6 +23,8 @@ use fnv::FnvHashMap;
 use rand::RngExt;
 use std::collections::HashMap;
 
+pub mod streetside;
+
 /// The city limits (OSM relation 110170), simplified to about 60 m, as (lat, lon).
 #[rustfmt::skip]
 const CITY: [(f64, f64); 102] = [
@@ -115,6 +117,9 @@ pub const LAWN_GROUNDS: &str = "arnis:lawn_grounds";
 
 /// Marks a house with a walk from its front door to the street and shrubs along its front.
 pub const FRONT_WALK: &str = "arnis:front_walk";
+
+/// Marks a house with a porch before its front door.
+pub const FRONT_PORCH: &str = "arnis:front_porch";
 
 /// Wikidata's Vulcan.
 const VULCAN: &str = "Q7943500";
@@ -233,6 +238,8 @@ struct Look {
     roofs: &'static [(Roof, u32)],
     /// Share of hipped roofs; the rest are gabled.
     hipped: f64,
+    /// Share with a front porch.
+    porch: f64,
 }
 
 const BUNGALOWS: Look = Look {
@@ -246,18 +253,21 @@ const BUNGALOWS: Look = Look {
     ],
     roofs: &[(SHINGLE, 60), (BROWN_SHINGLE, 22), (GREY_SHINGLE, 18)],
     hipped: 0.15,
+    porch: 0.75,
 };
 
 const TUDOR: Look = Look {
     walls: &[(RED_BRICK, 60), (BROWN_BRICK, 20), (PAINTED_BRICK, 20)],
     roofs: &[(SHINGLE, 75), (BROWN_SHINGLE, 25)],
     hipped: 0.1,
+    porch: 0.1,
 };
 
 const SPANISH: Look = Look {
     walls: &[(WHITE_STUCCO, 50), (CREAM_STUCCO, 30), (PEACH_STUCCO, 20)],
     roofs: &[(CLAY_TILE, 1)],
     hipped: 0.35,
+    porch: 0.1,
 };
 /// Share of Hollywood's houses that are Spanish Revival.
 const SPANISH_SHARE: f64 = 0.35;
@@ -271,6 +281,7 @@ const FRAME_COTTAGES: Look = Look {
     ],
     roofs: &[(SHINGLE, 55), (GREY_SHINGLE, 25), (BROWN_SHINGLE, 20)],
     hipped: 0.2,
+    porch: 0.8,
 };
 
 const RANCHES: Look = Look {
@@ -283,6 +294,7 @@ const RANCHES: Look = Look {
     ],
     roofs: &[(SHINGLE, 50), (GREY_SHINGLE, 25), (BROWN_SHINGLE, 25)],
     hipped: 0.4,
+    porch: 0.2,
 };
 
 const SHOPS: &[(Wall, u32)] = &[
@@ -364,6 +376,9 @@ fn dress(tags: &mut HashMap<String, String>, id: u64, kind: Kind, quarter: Quart
     fill(roof_key, roof);
     fill("roof:shape", if hipped { "hipped" } else { "gabled" });
     fill(FRONT_WALK, "yes");
+    if rng.random_bool(look.porch) {
+        fill(FRONT_PORCH, "yes");
+    }
 }
 
 /// A height nobody mapped: Overture's, estimated from the air.
@@ -752,16 +767,17 @@ fn driveway(
         return None;
     }
     let (ux, uz) = (dx / len, dz / len);
-    let clear = 2.0 * scale.max(0.5);
-    let sides = if left { [1.0, -1.0] } else { [-1.0, 1.0] };
-    sides.into_iter().find_map(|side| {
+    // Room for a car beside the wall, or on a tight lot just the drive.
+    let (l, r) = if left { (1.0, -1.0) } else { (-1.0, 1.0) };
+    let tries = [(l, 3.0), (r, 3.0), (l, 2.0), (r, 2.0)];
+    tries.into_iter().find_map(|(side, clear)| {
         let (px, pz) = (-uz * side, ux * side);
         // How far the house reaches out on this side.
         let reach = house
             .iter()
             .map(|p| (p.0 - centre.0) * px + (p.1 - centre.1) * pz)
             .fold(0.0, f64::max)
-            + clear;
+            + clear * scale.max(0.5);
         let from = (centre.0 + px * reach, centre.1 + pz * reach);
         let blocked = (0..=len as i32).any(|k| {
             let k = f64::from(k);
@@ -994,7 +1010,7 @@ fn fill(
     let trees = street_trees(elements, scale, &streets, &buildings, &quarter);
 
     let mut counts = [0usize; 3];
-    let mut laid = Vec::new();
+    let (mut laid, mut cars) = (Vec::new(), Vec::new());
     for e in elements.iter_mut() {
         let ProcessedElement::Way(way) = e else {
             continue;
@@ -1036,10 +1052,16 @@ fn fill(
             let left = element_rng(way.id ^ SALT_DRIVE).random_bool(0.5);
             let line =
                 street.and_then(|(at, ..)| driveway(&ring, centre, at, &buildings, scale, left));
-            laid.extend(line.map(|line| driveway_way(way.id, line)));
+            if let Some(line) = line {
+                laid.push(driveway_way(way.id, line));
+                cars.extend(streetside::car(way.id, line, scale, &buildings));
+            }
         }
     }
     let drives = laid.len();
+    let poles = streetside::poles(elements, &laid, scale, &buildings, &quarter);
+    laid.extend(cars);
+    laid.extend(poles);
     laid.extend(steeples);
     laid.extend(trees);
     elements.extend(laid);
@@ -1602,7 +1624,7 @@ mod tests {
         assert!(!of("roman_catholic") && !of("church_of_christ"));
     }
 
-    fn way(id: u64, pts: &[(i32, i32)], tags: &[(&str, &str)]) -> ProcessedElement {
+    pub(super) fn way(id: u64, pts: &[(i32, i32)], tags: &[(&str, &str)]) -> ProcessedElement {
         ProcessedElement::Way(ProcessedWay {
             id,
             nodes: pts

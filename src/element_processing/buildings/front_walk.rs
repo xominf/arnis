@@ -81,7 +81,7 @@ pub(super) fn generate(
             _ => continue,
         };
         // The first open cell before the wall or the porch in line with it.
-        let Some((x, z)) = (0..=4)
+        let Some((x, z)) = (0..=5)
             .map(|d| (door.0 + tx * t + nx * d, door.1 + tz * t + nz * d))
             .find(|&(x, z)| !own(x, z))
         else {

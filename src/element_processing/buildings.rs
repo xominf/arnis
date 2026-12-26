@@ -42,6 +42,7 @@ use row_houses::RowKit;
 pub use row_houses::RowRuns;
 mod composition;
 mod facade_kit;
+mod front_porch;
 mod front_walk;
 pub mod levels_around;
 mod outbuildings;
@@ -21486,17 +21487,26 @@ pub fn generate_buildings(
             &|x, z| ctx.building_footprints.contains(x, z) && !own_fill.contains(&(x, z)),
         );
     }
+    let mut front_porch = None;
     if config.is_ground_level && element.tags.contains_key(crate::homewood::FRONT_WALK) {
         if let Some(plan) = entrance_plans.first() {
+            let own = |x, z| own_fill.contains(&(x, z));
+            let paved = |x, z| {
+                ctx.road_mask.contains(x, z) || ctx.streets.is_some_and(|s| s.is_front(x, z))
+            };
+            let foreign = |x, z| ctx.building_footprints.contains(x, z) && !own(x, z);
+            if porch.is_none() && element.tags.contains_key(crate::homewood::FRONT_PORCH) {
+                front_porch =
+                    front_porch::plan(editor, plan, &config, element.id, &own, &paved, &foreign);
+            }
+            let deck: FnvHashSet<(i32, i32)> = front_porch.iter().flat_map(|p| p.cells()).collect();
             front_walk::generate(
                 editor,
                 plan,
                 (args.scale, element.id),
-                &|x, z| own_fill.contains(&(x, z)),
-                &|x, z| {
-                    ctx.road_mask.contains(x, z) || ctx.streets.is_some_and(|s| s.is_front(x, z))
-                },
-                &|x, z| ctx.building_footprints.contains(x, z) && !own_fill.contains(&(x, z)),
+                &|x, z| own(x, z) || deck.contains(&(x, z)),
+                &paved,
+                &foreign,
             );
         }
     }
@@ -22078,6 +22088,9 @@ pub fn generate_buildings(
         }
     }
 
+    if let Some(p) = &front_porch {
+        front_porch::build(editor, p, &config, element.id);
+    }
     if let Some(p) = &porch {
         porches::generate(
             editor,

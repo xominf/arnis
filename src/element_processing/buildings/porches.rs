@@ -645,7 +645,7 @@ pub(super) fn generate(
 
 /// The slab, and the stair if it is laid in stairs, of the main roof's eave
 /// over the porch, to roof the porch in.
-fn roof_material(
+pub(super) fn roof_material(
     editor: &WorldEditor,
     line: &[(i32, i32)],
     (nx, nz): (i32, i32),

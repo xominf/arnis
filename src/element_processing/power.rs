@@ -9,6 +9,7 @@ use crate::block_definitions::*;
 use crate::bresenham::bresenham_line;
 use crate::element_processing::bridges::BridgeSurfaceMap;
 use crate::floodfill_cache::{CoordinateBitmap, FloodFillCache};
+use crate::homewood::streetside;
 use crate::osm_parser::{ProcessedElement, ProcessedNode, ProcessedWay};
 use crate::world_editor::WorldEditor;
 use std::collections::HashMap;
@@ -474,7 +475,8 @@ fn generate_power_pole(editor: &mut WorldEditor, element: &ProcessedElement) {
         .get("material")
         .map(|m| m.as_str())
         .unwrap_or("wood");
-    generate_power_pole_impl(editor, first_node.x, first_node.z, height, pole_material);
+    let (x, z) = (first_node.x, first_node.z);
+    generate_power_pole_impl(editor, x, z, height, pole_material, (1, 0));
 }
 
 /// Generate a wooden/concrete power pole from a ProcessedNode
@@ -485,7 +487,10 @@ fn generate_power_pole_from_node(editor: &mut WorldEditor, node: &ProcessedNode)
         .get("material")
         .map(|m| m.as_str())
         .unwrap_or("wood");
-    generate_power_pole_impl(editor, node.x, node.z, height, pole_material);
+    // Across the street it stands along, where that is known.
+    let arm = streetside::toward_street(node).unwrap_or((1, 0));
+    generate_power_pole_impl(editor, node.x, node.z, height, pole_material, arm);
+    streetside::hang_light(editor, node, height);
 }
 
 /// Generate a wooden/concrete power pole
@@ -497,6 +502,7 @@ fn generate_power_pole_impl(
     z: i32,
     height: i32,
     pole_material: &str,
+    arm: (i32, i32),
 ) {
     let pole_block = match pole_material {
         "concrete" => LIGHT_GRAY_CONCRETE,
@@ -512,7 +518,7 @@ fn generate_power_pole_impl(
     // Cross-arm at top (perpendicular beam for wires), level with the pole's top however
     // the ground under its ends falls.
     let top = editor.get_ground_level(x, z) + height;
-    place_crossarm(editor, x, top, z, (1, 0));
+    place_crossarm(editor, x, top, z, arm);
     editor.set_block_absolute(END_ROD, x, top + 1, z, None, None); // Center insulator
 }
 

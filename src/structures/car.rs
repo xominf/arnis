@@ -117,6 +117,27 @@ pub fn place_vehicle(
     );
 }
 
+/// Most a block-built car sits off its driveway's direction, in degrees.
+const DRIVEWAY_SKEW_DEG: f64 = 28.0;
+
+/// Parks a private car at (cx, cz), its length along `yaw` as in `maybe_park_car_facing`.
+/// None built of blocks where the drive runs too far off the grid.
+pub fn park_private_car(editor: &mut WorldEditor, cx: i32, cz: i32, yaw: f64) {
+    let h = coord_hash(cx, cz);
+    if editor.parked_car_models() {
+        if editor.place_prop(super::Prop::Car) {
+            let base_y = editor.get_absolute_y(cx, 1, cz);
+            park_model(editor, cx, cz, base_y, yaw, h, i32::MAX);
+        }
+        return;
+    }
+    let quarters = (yaw / 90.0).round();
+    if (yaw - quarters * 90.0).abs() <= DRIVEWAY_SKEW_DEG {
+        let rot = (quarters as i64).rem_euclid(4) as u8;
+        place_vehicle(editor, cx, cz, rot, false, h);
+    }
+}
+
 fn car_height(car: &StructureSchematic) -> i32 {
     car.voxels.iter().map(|v| v.1 + 1).max().unwrap_or(0)
 }
