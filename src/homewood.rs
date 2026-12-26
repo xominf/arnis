@@ -11,7 +11,7 @@
 use crate::args::Args;
 use crate::coordinate_system::geographic::{LLBBox, LLPoint};
 use crate::deterministic_rng::element_rng;
-use crate::element_processing::vulcan;
+use crate::element_processing::{steeple, vulcan};
 use crate::osm_parser::{
     point_in_ring, ProcessedElement, ProcessedMemberRole, ProcessedNode, ProcessedWay,
 };
@@ -123,6 +123,12 @@ pub const TOWN_CENTRE: &str = "arnis:town_centre";
 /// 18th Street South and the streets either side, SoHo and City Hall: south, west, north, east.
 const CENTRE: (f64, f64, f64, f64) = (33.4775, -86.7940, 33.4825, -86.7887);
 
+/// The smallest church with a steeple, and how far apart two stand: the halls of one parish
+/// are nearer.
+const STEEPLE_M2: f64 = 250.0;
+const STEEPLE_APART_M: f64 = 90.0;
+
+const SALT_STEEPLE: u64 = 0x4057_00D0_0000_0020;
 const SALT_CENTRE: u64 = 0x4057_00D0_0000_0010;
 const SALT_STOREYS: u64 = 0x4057_00D0_0000_0005;
 const SALT_LAWN: u64 = 0x4057_00D0_0000_0004;
@@ -444,6 +450,7 @@ const HALL_ROOF: Landmark = &[("roof:shape", "hipped"), ("roof:colour", "#54565c
 const HALL_ROOF_M2: std::ops::RangeInclusive<f64> = 100.0..=3500.0;
 
 const CHURCH: Landmark = &[
+    (steeple::TAG, "yes"),
     ("building", "church"),
     ("building:material", "brick"),
     ("building:colour", "#976253"),
@@ -451,13 +458,33 @@ const CHURCH: Landmark = &[
     ("roof:colour", "#54565c"),
 ];
 
+/// A church of a tradition that builds no steeple, or not here.
+const PLAIN_CHURCH: Landmark = CHURCH.split_at(1).1;
+
+fn church(tags: &HashMap<String, String>) -> Landmark {
+    let plain = matches!(
+        tags.get("denomination").map(String::as_str),
+        Some("roman_catholic" | "coptic_orthodox" | "greek_orthodox" | "church_of_christ")
+    ) || tags
+        .get("religion")
+        .is_some_and(|r| r.as_str() != "christian")
+        || tags
+            .get("name")
+            .is_some_and(|n| n.to_lowercase().contains("church of christ"));
+    if plain {
+        PLAIN_CHURCH
+    } else {
+        CHURCH
+    }
+}
+
 /// What a public building is by the point or grounds mapped where it stands, as tags.
 type Landmark = &'static [(&'static str, &'static str)];
 
 fn landmark(tags: &HashMap<String, String>) -> Option<Landmark> {
     Some(match tags.get("amenity")?.as_str() {
         "university" | "college" => CAMPUS,
-        "place_of_worship" => CHURCH,
+        "place_of_worship" => church(tags),
         "school" => &[
             ("building", "school"),
             ("building:material", "brick"),
@@ -604,6 +631,20 @@ impl Streets {
     }
 
     /// The nearest street point within reach, whether homes line it, and its distance.
+    /// How far the nearest street is, a residential one counted as beyond every main road
+    /// in reach.
+    fn main_first(&self, p: (f64, f64)) -> Option<f64> {
+        let (cx, cz) = self.key(p);
+        (cx - 1..=cx + 1)
+            .flat_map(|x| (cz - 1..=cz + 1).map(move |z| (x, z)))
+            .filter_map(|c| self.grid.get(&c))
+            .flatten()
+            .map(|&(x, z, home)| ((x - p.0).hypot(z - p.1), home))
+            .filter(|s| s.0 <= self.cell)
+            .map(|(far, home)| if home { far + self.cell } else { far })
+            .min_by(f64::total_cmp)
+    }
+
     fn nearest(&self, p: (f64, f64)) -> Option<((f64, f64), bool, f64)> {
         let (cx, cz) = self.key(p);
         (cx - 1..=cx + 1)
@@ -938,6 +979,7 @@ fn fill(
     );
     narrow_creeks(elements, &quarter);
     dress_shops(elements, scale, &quarter);
+    let steeples = steeples(elements, scale, &streets, &quarter);
     let trees = street_trees(elements, scale, &streets, &buildings, &quarter);
 
     let mut counts = [0usize; 3];
@@ -985,6 +1027,7 @@ fn fill(
         }
     }
     let drives = laid.len();
+    laid.extend(steeples);
     laid.extend(trees);
     elements.extend(laid);
     (counts, drives)
@@ -1201,7 +1244,7 @@ fn dress_shops(
             .any(|k| k.starts_with("building:col") || k.starts_with("building:mat"));
         let public = match w.tags.get("building").map(String::as_str) {
             Some("yes") => landmark(&w.tags),
-            Some("church" | "chapel") => Some(CHURCH),
+            Some("church" | "chapel") => Some(church(&w.tags)),
             Some("school" | "university" | "college" | "civic") => Some(HALL),
             _ => None,
         };
@@ -1268,6 +1311,91 @@ fn dress_shops(
         w.tags
             .insert("building:colour".to_string(), colour.to_string());
     }
+}
+
+/// A steeple for each church that takes one, on its long axis near the end that faces the
+/// street; one to a church, whose halls go without.
+fn steeples(
+    elements: &[ProcessedElement],
+    scale: f64,
+    streets: &Streets,
+    quarter: impl Fn((f64, f64)) -> Option<Quarter>,
+) -> Vec<ProcessedElement> {
+    let mut churches: Vec<(f64, (f64, f64), &ProcessedWay)> = elements
+        .iter()
+        .filter_map(|e| match e {
+            ProcessedElement::Way(w)
+                if w.tags.contains_key(steeple::TAG)
+                    && matches!(
+                        w.tags.get("building").map(String::as_str),
+                        Some("church" | "chapel")
+                    ) =>
+            {
+                let (area, centre) = area_and_centre(&ring_of(&w.nodes));
+                (area >= STEEPLE_M2 * scale * scale && quarter(centre).is_some())
+                    .then_some((area, centre, w))
+            }
+            _ => None,
+        })
+        .collect();
+    churches.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.2.id.cmp(&b.2.id)));
+    let far = STEEPLE_APART_M * scale;
+    let mut taken = Points::new(far);
+    let mut out = Vec::new();
+    for (area, centre, w) in churches {
+        if taken.any_within(centre, far) {
+            continue;
+        }
+        let ring = ring_of(&w.nodes);
+        let Some(at) = steeple_spot(&ring, |p| streets.main_first(p), scale) else {
+            continue;
+        };
+        taken.add(centre);
+        // A steeple's size goes with its church's, by the side of a square as large.
+        let size = (area.sqrt() / (30.0 * scale)).clamp(0.7, 1.5) * scale;
+        out.push(ProcessedElement::Node(ProcessedNode {
+            id: w.id ^ SALT_STEEPLE,
+            tags: [(steeple::TAG.to_string(), format!("{size:.2}"))]
+                .into_iter()
+                .collect(),
+            x: at.0.round() as i32,
+            z: at.1.round() as i32,
+        }));
+    }
+    out
+}
+
+/// Where a church's steeple stands: a few metres in from the middle of the gable end nearest
+/// a street. A gable end is a wall the building runs back from further than it is wide, so
+/// one with wings has several.
+fn steeple_spot(
+    ring: &Ring,
+    street_m: impl Fn((f64, f64)) -> Option<f64>,
+    scale: f64,
+) -> Option<(f64, f64)> {
+    let inset = 5.0 * scale;
+    let inside = |p: (f64, f64)| point_in_ring(p.0, p.1, ring);
+    let mut best: Option<(f64, (f64, f64))> = None;
+    for w in ring.windows(2) {
+        let (dx, dz) = (w[1].0 - w[0].0, w[1].1 - w[0].1);
+        let len = dx.hypot(dz);
+        if len < 7.0 * scale || len > 40.0 * scale {
+            continue;
+        }
+        let mid = ((w[0].0 + w[1].0) / 2.0, (w[0].1 + w[1].1) / 2.0);
+        for (nx, nz) in [(-dz / len, dx / len), (dz / len, -dx / len)] {
+            let at = |t: f64| (mid.0 + nx * t, mid.1 + nz * t);
+            let deep = (1..=len.max(inset * 2.0).ceil() as i32).all(|t| inside(at(t.into())));
+            if !deep {
+                continue;
+            }
+            let far = street_m(mid).unwrap_or(f64::MAX);
+            if best.is_none_or(|b| far < b.0) {
+                best = Some((far, at(inset)));
+            }
+        }
+    }
+    best.map(|b| b.1)
 }
 
 /// Street trees along downtown's mapped sidewalks, on the curb side of each, clear of
@@ -1398,6 +1526,44 @@ fn narrow_creeks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_steeple_stands_over_the_gable_end_by_the_street() {
+        // A nave 14 wide and 40 long, and the same with a wing that makes an L of it.
+        let nave = vec![
+            (0.0, 0.0),
+            (14.0, 0.0),
+            (14.0, 40.0),
+            (0.0, 40.0),
+            (0.0, 0.0),
+        ];
+        let south = |p: (f64, f64)| Some(60.0 - p.1);
+        assert_eq!(steeple_spot(&nave, south, 1.0), Some((7.0, 35.0)));
+        let ell = vec![
+            (0.0, 0.0),
+            (60.0, 0.0),
+            (60.0, 14.0),
+            (14.0, 14.0),
+            (14.0, 40.0),
+            (0.0, 40.0),
+            (0.0, 0.0),
+        ];
+        assert_eq!(steeple_spot(&ell, south, 1.0), Some((7.0, 35.0)));
+        let east = |p: (f64, f64)| Some(80.0 - p.0);
+        assert_eq!(steeple_spot(&ell, east, 1.0), Some((55.0, 7.0)));
+    }
+
+    #[test]
+    fn churches_without_the_tradition_go_without_a_steeple() {
+        let of = |denomination: &str| {
+            let tags = [("denomination".to_string(), denomination.to_string())]
+                .into_iter()
+                .collect();
+            church(&tags).iter().any(|t| t.0 == steeple::TAG)
+        };
+        assert!(of("baptist") && of("united_methodist"));
+        assert!(!of("roman_catholic") && !of("church_of_christ"));
+    }
 
     fn way(id: u64, pts: &[(i32, i32)], tags: &[(&str, &str)]) -> ProcessedElement {
         ProcessedElement::Way(ProcessedWay {

@@ -20,7 +20,7 @@ Choose your area on the map using the rectangle tool, then simply click on <i>St
 Additionally, you can customize various generation settings, such as world scale, spawn point, or building interior generation.
 
 ### Homewood, Alabama
-This fork gives special care to Homewood. Inside the city limits, buildings the maps know only as an outline get the look usual in their neighbourhood: brick and painted-brick bungalows in Edgewood, Tudor and Spanish Revival in Hollywood, frame cottages in Rosedale, brick ranches in West Homewood and brick shops downtown. Front doors face the street and have a walk; driveways, lawns, street trees and the local mix of pine, oak and tulip poplar are filled in; and Samford's halls, the churches, the schools and Vulcan have their own looks.
+This fork gives special care to Homewood. Inside the city limits, buildings the maps know only as an outline get the look usual in their neighbourhood: brick and painted-brick bungalows in Edgewood, Tudor and Spanish Revival in Hollywood, frame cottages in Rosedale, brick ranches in West Homewood and brick shops downtown. Front doors face the street and have a walk; driveways, lawns, street trees and the local mix of pine, oak and tulip poplar are filled in; and Samford's halls, the churches with their white steeples, the schools and Vulcan have their own looks.
 
 The styles are typical of each neighbourhood, not surveyed house by house, and anything mapped in OpenStreetMap wins over them. To see the whole city, generate `--bbox "33.4265,-86.8489,33.4935,-86.7681"`; to turn it all off, pass `--homewood=false`.
 

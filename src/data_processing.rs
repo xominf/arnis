@@ -776,6 +776,8 @@ fn process_element(
                 cemetery::generate_mapped_grave(editor, node, building_footprints);
             } else if camp_sites::is_pitch(&node.tags) {
                 camp_sites::generate_pitch_node(editor, node);
+            } else if node.tags.contains_key(steeple::TAG) {
+                steeple::place(editor, node);
             } else if node.tags.contains_key("tourism") {
                 tourisms::generate_tourisms(editor, node, road_mask);
             } else if node.tags.contains_key("man_made") {

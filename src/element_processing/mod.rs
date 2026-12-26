@@ -67,6 +67,7 @@ pub mod sport_pitches;
 pub mod stadiums;
 pub mod stations;
 pub mod statues;
+pub mod steeple;
 pub mod street_furniture;
 pub mod street_grid;
 pub(crate) mod structure_kit;
